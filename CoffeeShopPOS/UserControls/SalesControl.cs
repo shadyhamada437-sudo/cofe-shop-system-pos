@@ -1,15 +1,21 @@
-﻿using CoffeeShopPOS.Dialogs;
+using System.Data;
+using CoffeeShopPOS.Data;
+using CoffeeShopPOS.Dialogs;
 using CoffeeShopPOS.Helpers;
 using CoffeeShopPOS.Models;
+using Microsoft.Data.SqlClient;
 
 namespace CoffeeShopPOS.UserControls;
 
 /// <summary>
-/// Sales / Transactions screen with combined filters, status colouring, details and cancel.
+/// Sales / Transactions screen backed by SQL Server via ADO.NET.
+/// Demonstrates combined parameterized SQL filtering, DataTable/BindingSource binding,
+/// transaction details retrieval, and transactional cancellation with stock restoration.
 /// </summary>
 public partial class SalesControl : UserControl
 {
-    private readonly List<Sale> _sales = MockData.GetSales();
+    private readonly SaleRepository _saleRepo = new();
+    private readonly BindingSource _bindingSource = new();
 
     private readonly TextBox _searchBox;
     private readonly DateTimePicker _from;
@@ -18,6 +24,7 @@ public partial class SalesControl : UserControl
     private readonly ComboBox _status;
     private readonly ComboBox _orderType;
     private readonly DataGridView _grid;
+    private bool _suppressRefresh;
 
     public SalesControl()
     {
@@ -98,25 +105,67 @@ public partial class SalesControl : UserControl
         btnCancel.Click += (s, e) => CancelSelected();
         actionBar.Controls.AddRange(new Control[] { btnView, btnPrint, btnCancel });
 
-        // ── Grid ──
-        _grid = new DataGridView { Dock = DockStyle.Fill };
+        // ── Data-bound Grid ──
+        _grid = new DataGridView
+        {
+            Dock = DockStyle.Fill,
+            AutoGenerateColumns = false,
+            MultiSelect = false,
+            DataSource = _bindingSource
+        };
         ThemeManager.StyleDataGridView(_grid);
         UIHelper.SetDoubleBuffered(_grid);
-        _grid.MultiSelect = false;
-        _grid.Columns.Add("Txn", "Transaction ID");
-        _grid.Columns.Add("Date", "Date/Time");
-        _grid.Columns.Add("Cashier", "Cashier");
-        _grid.Columns.Add("Order", "Order Type");
-        _grid.Columns.Add("Payment", "Payment");
-        _grid.Columns.Add("Subtotal", "Subtotal ($)");
-        _grid.Columns.Add("Discount", "Discount ($)");
-        _grid.Columns.Add("Tax", "Tax ($)");
-        _grid.Columns.Add("Total", "Total ($)");
-        _grid.Columns.Add("Status", "Status");
-        _grid.Columns["Date"]!.FillWeight = 120;
-        foreach (var n in new[] { "Subtotal", "Discount", "Tax", "Total" })
-            _grid.Columns[n]!.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
-        _grid.Columns["Status"]!.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "TransactionId", HeaderText = "Transaction ID", DataPropertyName = "TransactionId" });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "SaleDateTime", HeaderText = "Date/Time", DataPropertyName = "SaleDateTime", FillWeight = 120,
+            DefaultCellStyle = { Format = "yyyy-MM-dd HH:mm" }
+        });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "CashierName", HeaderText = "Cashier", DataPropertyName = "CashierName" });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "OrderTypeDisplay", HeaderText = "Order Type", DataPropertyName = "OrderTypeDisplay" });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "PaymentMethod", HeaderText = "Payment", DataPropertyName = "PaymentMethod" });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "Subtotal", HeaderText = "Subtotal ($)", DataPropertyName = "Subtotal",
+            DefaultCellStyle = { Format = "N2", Alignment = DataGridViewContentAlignment.MiddleRight }
+        });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "Discount", HeaderText = "Discount ($)", DataPropertyName = "Discount",
+            DefaultCellStyle = { Format = "N2", Alignment = DataGridViewContentAlignment.MiddleRight }
+        });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "Tax", HeaderText = "Tax ($)", DataPropertyName = "Tax",
+            DefaultCellStyle = { Format = "N2", Alignment = DataGridViewContentAlignment.MiddleRight }
+        });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "Total", HeaderText = "Total ($)", DataPropertyName = "Total",
+            DefaultCellStyle = { Format = "N2", Alignment = DataGridViewContentAlignment.MiddleRight }
+        });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "Status", HeaderText = "Status", DataPropertyName = "Status",
+            DefaultCellStyle = { Alignment = DataGridViewContentAlignment.MiddleCenter }
+        });
+
+        _grid.CellFormatting += (s, e) =>
+        {
+            if (e.RowIndex >= 0 && _grid.Columns[e.ColumnIndex].Name == "Status" && e.Value != null)
+            {
+                if (Enum.TryParse<SaleStatus>(e.Value.ToString(), out var st))
+                {
+                    Color col = SaleDetailsDialog.StatusColor(st);
+                    e.CellStyle!.BackColor = col;
+                    e.CellStyle.SelectionBackColor = col;
+                    e.CellStyle.ForeColor = Color.White;
+                    e.CellStyle.SelectionForeColor = Color.White;
+                    e.CellStyle.Font = ThemeManager.BodyBoldFont;
+                }
+            }
+        };
         _grid.CellDoubleClick += (s, e) => { if (e.RowIndex >= 0) ViewSelected(); };
 
         Controls.Add(_grid);
@@ -124,14 +173,16 @@ public partial class SalesControl : UserControl
         Controls.Add(filterRow);
         Controls.Add(topBar);
 
-        _searchBox.TextChanged += (s, e) => RefreshGrid();
-        _from.ValueChanged += (s, e) => RefreshGrid();
-        _to.ValueChanged += (s, e) => RefreshGrid();
-        _payment.SelectedIndexChanged += (s, e) => RefreshGrid();
-        _status.SelectedIndexChanged += (s, e) => RefreshGrid();
-        _orderType.SelectedIndexChanged += (s, e) => RefreshGrid();
+        _searchBox.TextChanged += (s, e) => { if (!_suppressRefresh) RefreshGrid(); };
+        _from.ValueChanged += (s, e) => { if (!_suppressRefresh) RefreshGrid(); };
+        _to.ValueChanged += (s, e) => { if (!_suppressRefresh) RefreshGrid(); };
+        _payment.SelectedIndexChanged += (s, e) => { if (!_suppressRefresh) RefreshGrid(); };
+        _status.SelectedIndexChanged += (s, e) => { if (!_suppressRefresh) RefreshGrid(); };
+        _orderType.SelectedIndexChanged += (s, e) => { if (!_suppressRefresh) RefreshGrid(); };
 
         RefreshGrid();
+        VisibleChanged += (_, _) => { if (Visible) RefreshGrid(); };
+        Disposed += (_, _) => _bindingSource.Dispose();
     }
 
     private string SearchText => _searchBox.Text == (string?)_searchBox.Tag ? "" : _searchBox.Text.Trim();
@@ -144,85 +195,139 @@ public partial class SalesControl : UserControl
 
     private void ResetFilters()
     {
+        _suppressRefresh = true;
         _searchBox.Text = (string)_searchBox.Tag!;
         _searchBox.ForeColor = ThemeManager.SecondaryText;
         ResetDates();
         _payment.SelectedIndex = 0;
         _status.SelectedIndex = 0;
         _orderType.SelectedIndex = 0;
+        _suppressRefresh = false;
         RefreshGrid();
     }
 
     private void RefreshGrid()
     {
-        string? selectedTxn = (_grid.CurrentRow?.Tag as Sale)?.TransactionId;
-        string search = SearchText;
-        DateTime from = _from.Value.Date, to = _to.Value.Date;
-
-        var filtered = _sales.Where(s =>
-            (search.Length == 0 || s.TransactionId.Contains(search, StringComparison.OrdinalIgnoreCase)) &&
-            s.DateTime.Date >= from && s.DateTime.Date <= to &&
-            (_payment.SelectedIndex <= 0 || s.PaymentMethod.ToString() == _payment.SelectedItem!.ToString()) &&
-            (_status.SelectedIndex <= 0 || s.Status.ToString() == _status.SelectedItem!.ToString()) &&
-            (_orderType.SelectedIndex <= 0 || SaleDetailsDialog.FormatOrderType(s.OrderType) == _orderType.SelectedItem!.ToString()))
-            .OrderByDescending(s => s.DateTime);
-
-        _grid.Rows.Clear();
-        foreach (var s in filtered)
+        try
         {
-            int idx = _grid.Rows.Add(s.TransactionId, s.DateTime.ToString("yyyy-MM-dd HH:mm"), s.CashierName,
-                SaleDetailsDialog.FormatOrderType(s.OrderType), s.PaymentMethod.ToString(),
-                s.Subtotal.ToString("N2"), s.Discount.ToString("N2"), s.Tax.ToString("N2"), s.Total.ToString("N2"),
-                s.Status.ToString());
-            var row = _grid.Rows[idx];
-            row.Tag = s;
+            int? selectedSaleId = SelectedSaleId;
+            string? paymentFilter = _payment.SelectedIndex > 0 ? _payment.SelectedItem?.ToString() : null;
+            string? statusFilter = _status.SelectedIndex > 0 ? _status.SelectedItem?.ToString() : null;
+            string? orderFilter = _orderType.SelectedIndex > 0
+                ? (_orderType.SelectedItem?.ToString() == "Dine In" ? "DineIn" : "Takeaway")
+                : null;
 
-            var cell = row.Cells["Status"];
-            cell.Style.BackColor = SaleDetailsDialog.StatusColor(s.Status);
-            cell.Style.SelectionBackColor = SaleDetailsDialog.StatusColor(s.Status);
-            cell.Style.ForeColor = Color.White;
-            cell.Style.SelectionForeColor = Color.White;
-            cell.Style.Font = ThemeManager.BodyBoldFont;
+            DataTable table = _saleRepo.GetSalesDataTable(
+                SearchText, _from.Value.Date, _to.Value.Date, paymentFilter, statusFilter, orderFilter);
+            _bindingSource.DataSource = table;
 
-            if (selectedTxn == s.TransactionId) row.Selected = true;
+            if (selectedSaleId.HasValue)
+            {
+                foreach (DataGridViewRow row in _grid.Rows)
+                {
+                    if (row.DataBoundItem is DataRowView drv && Convert.ToInt32(drv["Id"]) == selectedSaleId.Value)
+                    {
+                        row.Selected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading sales history", FindForm());
         }
     }
 
-    private Sale? SelectedSale =>
-        _grid.SelectedRows.Count > 0 ? _grid.SelectedRows[0].Tag as Sale : _grid.CurrentRow?.Tag as Sale;
+    private int? SelectedSaleId
+    {
+        get
+        {
+            DataGridViewRow? row = _grid.SelectedRows.Count > 0 ? _grid.SelectedRows[0] : _grid.CurrentRow;
+            if (row?.DataBoundItem is DataRowView drv)
+                return Convert.ToInt32(drv["Id"]);
+            return null;
+        }
+    }
 
     private void ViewSelected()
     {
-        var sale = SelectedSale;
-        if (sale == null) { MessageBox.Show("Please select a transaction first.", "View Sale", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
-        using var dlg = new SaleDetailsDialog(sale);
-        dlg.ShowDialog(FindForm());
+        int? id = SelectedSaleId;
+        if (!id.HasValue)
+        {
+            MessageBox.Show("Please select a transaction first.", "View Sale", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        try
+        {
+            Sale? sale = _saleRepo.GetByIdWithItems(id.Value);
+            if (sale == null)
+            {
+                MessageBox.Show("Transaction not found in database.", "View Sale", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            using var dlg = new SaleDetailsDialog(sale);
+            dlg.ShowDialog(FindForm());
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading sale details", FindForm());
+        }
     }
 
     private void PrintSelected()
     {
-        var sale = SelectedSale;
-        if (sale == null) { MessageBox.Show("Please select a transaction first.", "Print Receipt", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
-        if (FindForm() is Forms.MainForm mainForm)
+        int? id = SelectedSaleId;
+        if (!id.HasValue)
         {
-            mainForm.LoadPage(new ReceiptControl(sale));
+            MessageBox.Show("Please select a transaction first.", "Print Receipt", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        try
+        {
+            Sale? sale = _saleRepo.GetByIdWithItems(id.Value);
+            if (sale != null && FindForm() is Forms.MainForm mainForm)
+                mainForm.LoadPage(new ReceiptControl(sale));
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading receipt", FindForm());
         }
     }
 
     private void CancelSelected()
     {
-        var sale = SelectedSale;
-        if (sale == null) { MessageBox.Show("Please select a transaction first.", "Cancel Sale", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
-        if (sale.Status != SaleStatus.Completed)
+        int? id = SelectedSaleId;
+        if (!id.HasValue)
         {
-            MessageBox.Show($"Only completed sales can be cancelled. This sale is already {sale.Status}.", "Cancel Sale",
+            MessageBox.Show("Please select a transaction first.", "Cancel Sale", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        var drv = _grid.CurrentRow?.DataBoundItem as DataRowView;
+        string txnId = drv?["TransactionId"]?.ToString() ?? $"#{id.Value}";
+        string statusText = drv?["Status"]?.ToString() ?? "";
+
+        if (!string.Equals(statusText, "Completed", StringComparison.OrdinalIgnoreCase))
+        {
+            MessageBox.Show($"Only completed sales can be cancelled. This sale is already {statusText}.", "Cancel Sale",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        if (ConfirmationDialog.Show($"Cancel transaction {sale.TransactionId}?", "Cancel Sale") != DialogResult.OK)
+
+        if (ConfirmationDialog.Show($"Cancel transaction {txnId} and restore product stock?", "Cancel Sale") != DialogResult.OK)
             return;
-        sale.Status = SaleStatus.Cancelled;
-        RefreshGrid();
+
+        try
+        {
+            _saleRepo.CancelSaleWithStockRestore(id.Value);
+            RefreshGrid();
+        }
+        catch (Exception ex)
+        {
+            DatabaseConnection.ShowError(ex, "cancelling sale", FindForm());
+        }
     }
 }
-

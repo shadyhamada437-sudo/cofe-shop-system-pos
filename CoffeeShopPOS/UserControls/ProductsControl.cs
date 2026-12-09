@@ -1,20 +1,28 @@
-﻿using CoffeeShopPOS.Dialogs;
+using System.Data;
+using CoffeeShopPOS.Data;
+using CoffeeShopPOS.Dialogs;
 using CoffeeShopPOS.Helpers;
 using CoffeeShopPOS.Models;
+using Microsoft.Data.SqlClient;
 
 namespace CoffeeShopPOS.UserControls;
 
 /// <summary>
-/// Products / Menu management screen with search, category filter and CRUD.
+/// Products / Menu management screen backed by SQL Server via ADO.NET.
+/// Demonstrates DataSet/DataTable, SqlDataAdapter, BindingSource data binding,
+/// parameterized search/filtering, CRUD, and SqlException handling.
 /// </summary>
 public partial class ProductsControl : UserControl
 {
-    private readonly List<Product> _products = MockData.GetProducts();
-    private readonly List<Category> _categories = MockData.GetCategories();
+    private readonly ProductRepository _productRepo = new();
+    private readonly CategoryRepository _categoryRepo = new();
+    private readonly BindingSource _bindingSource = new();
 
     private readonly TextBox _searchBox;
     private readonly ComboBox _categoryFilter;
     private readonly DataGridView _grid;
+    private List<Category> _categories = new();
+    private bool _suppressFilterEvents;
 
     public ProductsControl()
     {
@@ -43,7 +51,7 @@ public partial class ProductsControl : UserControl
         _searchBox.Width = 220;
         _searchBox.Margin = new Padding(0, 4, 10, 0);
 
-        _categoryFilter = new ComboBox { Width = 160, Margin = new Padding(0, 4, 10, 0) };
+        _categoryFilter = new ComboBox { Width = 170, Margin = new Padding(0, 4, 10, 0) };
         ThemeManager.StyleComboBox(_categoryFilter);
 
         var btnAdd = UIHelper.CreateIconButton("+ Add Product", ThemeManager.Success);
@@ -64,28 +72,54 @@ public partial class ProductsControl : UserControl
         btnEdit.Click += (s, e) => EditSelected();
         var btnDelete = UIHelper.CreateIconButton("🗑 Delete", ThemeManager.Danger);
         btnDelete.Click += (s, e) => DeleteSelected();
-        actionBar.Controls.AddRange(new Control[] { btnEdit, btnDelete });
+        var btnToggle = UIHelper.CreateIconButton("⇄ Toggle Availability", ThemeManager.Secondary);
+        btnToggle.MinimumSize = new Size(165, 40);
+        btnToggle.Click += (s, e) => ToggleAvailability();
+        actionBar.Controls.AddRange(new Control[] { btnEdit, btnDelete, btnToggle });
 
-        // ── Grid ──
-        _grid = new DataGridView { Dock = DockStyle.Fill };
+        // ── Data-bound Grid ──
+        _grid = new DataGridView
+        {
+            Dock = DockStyle.Fill,
+            AutoGenerateColumns = false,
+            MultiSelect = false,
+            DataSource = _bindingSource
+        };
         ThemeManager.StyleDataGridView(_grid);
         UIHelper.SetDoubleBuffered(_grid);
-        _grid.MultiSelect = false;
-        _grid.Columns.Add("Id", "ID");
-        _grid.Columns.Add("Name", "Name");
-        _grid.Columns.Add("Category", "Category");
-        _grid.Columns.Add("Price", "Selling Price");
-        _grid.Columns.Add("Cost", "Cost Price");
-        _grid.Columns.Add("Stock", "Stock");
-        _grid.Columns.Add("Available", "Available");
-        _grid.Columns["Id"]!.FillWeight = 30;
-        _grid.Columns["Name"]!.FillWeight = 150;
-        _grid.Columns["Stock"]!.FillWeight = 50;
-        _grid.Columns["Available"]!.FillWeight = 60;
-        _grid.Columns["Price"]!.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
-        _grid.Columns["Cost"]!.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
-        _grid.Columns["Stock"]!.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
 
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Id", HeaderText = "ID", DataPropertyName = "Id", FillWeight = 30 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Name", HeaderText = "Name", DataPropertyName = "Name", FillWeight = 150 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "CategoryName", HeaderText = "Category", DataPropertyName = "CategoryName", FillWeight = 90 });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "SellingPrice", HeaderText = "Selling Price", DataPropertyName = "SellingPrice",
+            DefaultCellStyle = { Format = "C2", Alignment = DataGridViewContentAlignment.MiddleRight }
+        });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "CostPrice", HeaderText = "Cost Price", DataPropertyName = "CostPrice",
+            DefaultCellStyle = { Format = "C2", Alignment = DataGridViewContentAlignment.MiddleRight }
+        });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "StockQuantity", HeaderText = "Stock", DataPropertyName = "StockQuantity", FillWeight = 50,
+            DefaultCellStyle = { Alignment = DataGridViewContentAlignment.MiddleRight }
+        });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
+            Name = "AvailableText", HeaderText = "Available", DataPropertyName = "AvailableText", FillWeight = 60
+        });
+
+        _grid.CellFormatting += (s, e) =>
+        {
+            if (e.RowIndex >= 0 && _grid.Columns[e.ColumnIndex].Name == "AvailableText" && e.Value != null)
+            {
+                bool avail = string.Equals(e.Value.ToString(), "Yes", StringComparison.OrdinalIgnoreCase);
+                e.CellStyle!.ForeColor = avail ? ThemeManager.Success : ThemeManager.Danger;
+                e.CellStyle.Font = ThemeManager.BodyBoldFont;
+            }
+        };
         _grid.CellDoubleClick += (s, e) => { if (e.RowIndex >= 0) EditSelected(); };
         _grid.CellMouseDown += (s, e) =>
         {
@@ -97,104 +131,185 @@ public partial class ProductsControl : UserControl
             }
         };
 
-        // Context menu
         var menu = new ContextMenuStrip { Font = ThemeManager.BodyFont };
         menu.Items.Add("Edit", null, (s, e) => EditSelected());
         menu.Items.Add("Delete", null, (s, e) => DeleteSelected());
         menu.Items.Add("Toggle Availability", null, (s, e) => ToggleAvailability());
         _grid.ContextMenuStrip = menu;
 
-        // Dock order: Fill first, then Top controls (last added is outermost)
         Controls.Add(_grid);
         Controls.Add(actionBar);
         Controls.Add(topBar);
 
-        // Filters
-        _categoryFilter.Items.Add("All Categories");
-        foreach (var c in _categories) _categoryFilter.Items.Add(c.Name);
-        _categoryFilter.SelectedIndex = 0;
-        _categoryFilter.SelectedIndexChanged += (s, e) => RefreshGrid();
-        _searchBox.TextChanged += (s, e) => RefreshGrid();
+        _categoryFilter.SelectedIndexChanged += (s, e) => { if (!_suppressFilterEvents) RefreshGrid(); };
+        _searchBox.TextChanged += (s, e) => { if (!_suppressFilterEvents) RefreshGrid(); };
 
+        LoadCategoriesFilter();
         RefreshGrid();
+        VisibleChanged += (_, _) =>
+        {
+            if (Visible)
+            {
+                LoadCategoriesFilter();
+                RefreshGrid();
+            }
+        };
+        Disposed += (_, _) => _bindingSource.Dispose();
     }
 
     private string SearchText => _searchBox.Text == (string?)_searchBox.Tag ? "" : _searchBox.Text.Trim();
 
-    private void RefreshGrid()
+    private void LoadCategoriesFilter()
     {
-        int? selectedId = (_grid.CurrentRow?.Tag as Product)?.Id;
-        string search = SearchText;
-        string? category = _categoryFilter.SelectedIndex > 0 ? _categoryFilter.SelectedItem?.ToString() : null;
-
-        var filtered = _products.Where(p =>
-            (search.Length == 0 || p.Name.Contains(search, StringComparison.OrdinalIgnoreCase)) &&
-            (category == null || p.CategoryName == category));
-
-        _grid.Rows.Clear();
-        foreach (var p in filtered)
+        try
         {
-            int idx = _grid.Rows.Add(p.Id, p.Name, p.CategoryName, p.SellingPrice.ToString("C2"),
-                p.CostPrice.ToString("C2"), p.StockQuantity, p.IsAvailable ? "Yes" : "No");
-            var row = _grid.Rows[idx];
-            row.Tag = p;
-            var cell = row.Cells["Available"];
-            cell.Style.ForeColor = p.IsAvailable ? ThemeManager.Success : ThemeManager.Danger;
-            cell.Style.Font = ThemeManager.BodyBoldFont;
-            if (selectedId == p.Id) row.Selected = true;
+            _suppressFilterEvents = true;
+            string? prevName = _categoryFilter.SelectedIndex > 0 ? _categoryFilter.SelectedItem?.ToString() : null;
+            _categories = _categoryRepo.GetAll();
+            _categoryFilter.Items.Clear();
+            _categoryFilter.Items.Add("All Categories");
+            foreach (var c in _categories)
+                _categoryFilter.Items.Add(c.Name);
+
+            int idx = prevName != null ? _categoryFilter.Items.IndexOf(prevName) : 0;
+            _categoryFilter.SelectedIndex = idx >= 0 ? idx : 0;
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading categories", FindForm());
+        }
+        finally
+        {
+            _suppressFilterEvents = false;
         }
     }
 
-    private Product? SelectedProduct =>
-        _grid.SelectedRows.Count > 0 ? _grid.SelectedRows[0].Tag as Product : _grid.CurrentRow?.Tag as Product;
+    private void RefreshGrid()
+    {
+        try
+        {
+            int? selectedId = SelectedProductId;
+            int? catId = null;
+            if (_categoryFilter.SelectedIndex > 0 && _categoryFilter.SelectedItem is string catName)
+                catId = _categories.FirstOrDefault(c => c.Name == catName)?.Id;
+
+            DataSet ds = _productRepo.GetProductsAndCategoriesDataSet(SearchText, catId);
+            _bindingSource.DataSource = ds.Tables["Products"];
+
+            if (selectedId.HasValue)
+            {
+                foreach (DataGridViewRow row in _grid.Rows)
+                {
+                    if (row.DataBoundItem is DataRowView drv && Convert.ToInt32(drv["Id"]) == selectedId.Value)
+                    {
+                        row.Selected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading products", FindForm());
+        }
+    }
+
+    private int? SelectedProductId
+    {
+        get
+        {
+            DataGridViewRow? row = _grid.SelectedRows.Count > 0 ? _grid.SelectedRows[0] : _grid.CurrentRow;
+            if (row?.DataBoundItem is DataRowView drv)
+                return Convert.ToInt32(drv["Id"]);
+            return null;
+        }
+    }
 
     private void AddProduct()
     {
         using var dlg = new ProductDialog();
         if (dlg.ShowDialog(FindForm()) != DialogResult.OK) return;
-        dlg.Result.Id = _products.Count == 0 ? 1 : _products.Max(p => p.Id) + 1;
-        _products.Add(dlg.Result);
-        RefreshGrid();
+
+        try
+        {
+            _productRepo.Insert(dlg.Result);
+            RefreshGrid();
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "adding product", FindForm());
+        }
     }
 
     private void EditSelected()
     {
-        var product = SelectedProduct;
-        if (product == null) { MessageBox.Show("Please select a product first.", "Edit Product", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+        int? id = SelectedProductId;
+        if (!id.HasValue)
+        {
+            MessageBox.Show("Please select a product first.", "Edit Product", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
 
-        using var dlg = new ProductDialog(product);
-        if (dlg.ShowDialog(FindForm()) != DialogResult.OK) return;
+        try
+        {
+            Product? product = _productRepo.GetById(id.Value);
+            if (product == null)
+            {
+                MessageBox.Show("The selected product no longer exists in the database.", "Edit Product", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                RefreshGrid();
+                return;
+            }
 
-        var r = dlg.Result;
-        product.Name = r.Name;
-        product.CategoryId = r.CategoryId;
-        product.CategoryName = r.CategoryName;
-        product.Description = r.Description;
-        product.SellingPrice = r.SellingPrice;
-        product.CostPrice = r.CostPrice;
-        product.StockQuantity = r.StockQuantity;
-        product.ImagePath = r.ImagePath;
-        product.IsAvailable = r.IsAvailable;
-        RefreshGrid();
+            using var dlg = new ProductDialog(product);
+            if (dlg.ShowDialog(FindForm()) != DialogResult.OK) return;
+
+            dlg.Result.Id = product.Id;
+            _productRepo.Update(dlg.Result);
+            RefreshGrid();
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "updating product", FindForm());
+        }
     }
 
     private void DeleteSelected()
     {
-        var product = SelectedProduct;
-        if (product == null) { MessageBox.Show("Please select a product first.", "Delete Product", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
-
-        if (ConfirmationDialog.Show($"Delete product \"{product.Name}\"?\nThis cannot be undone.", "Delete Product") != DialogResult.OK)
+        int? id = SelectedProductId;
+        if (!id.HasValue)
+        {
+            MessageBox.Show("Please select a product first.", "Delete Product", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
-        _products.Remove(product);
-        RefreshGrid();
+        }
+
+        string name = (_grid.CurrentRow?.DataBoundItem as DataRowView)?["Name"]?.ToString() ?? $"#{id.Value}";
+        if (ConfirmationDialog.Show($"Delete product \"{name}\"?\nThis cannot be undone.", "Delete Product") != DialogResult.OK)
+            return;
+
+        try
+        {
+            _productRepo.Delete(id.Value);
+            RefreshGrid();
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "deleting product", FindForm());
+        }
     }
 
     private void ToggleAvailability()
     {
-        var product = SelectedProduct;
-        if (product == null) return;
-        product.IsAvailable = !product.IsAvailable;
-        RefreshGrid();
+        int? id = SelectedProductId;
+        if (!id.HasValue) return;
+
+        try
+        {
+            _productRepo.ToggleAvailability(id.Value);
+            RefreshGrid();
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "toggling product availability", FindForm());
+        }
     }
 }
-

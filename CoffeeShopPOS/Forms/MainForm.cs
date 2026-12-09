@@ -1,4 +1,4 @@
-﻿using CoffeeShopPOS.Helpers;
+using CoffeeShopPOS.Helpers;
 using CoffeeShopPOS.Models;
 using CoffeeShopPOS.UserControls;
 
@@ -22,6 +22,7 @@ public partial class MainForm : Form
         new("📁  Categories",             "Categories",          "Categories",          "CategoriesControl"),
         new("🧾  Billing / Receipts",     "Billing / Receipts",  "Receipts",            "ReceiptControl"),
         new("📈  Sales Analytics",        "Sales Analytics",     "Sales Analytics",     "AnalyticsControl"),
+        new("📡  Kitchen Network",        "Kitchen Network",     "Kitchen Network",     "KitchenNetworkControl"),
         new("⚙️  Settings",               "Settings",            "Settings",            "SettingsControl"),
     };
 
@@ -45,7 +46,7 @@ public partial class MainForm : Form
     public MainForm(Cashier cashier)
     {
         CurrentCashier = cashier;
-        MockData.CurrentCashier = cashier;
+        AppSession.CurrentCashier = cashier;
         InitializeUI();
         NavigateTo(0);
     }
@@ -75,7 +76,21 @@ public partial class MainForm : Form
         _clockTimer.Start();
         UpdateClock();
 
-        FormClosing += (s, e) => _clockTimer.Stop();
+        FormClosing += async (s, e) =>
+        {
+            _clockTimer.Stop();
+            if (AppSession.NetworkClient.IsConnected)
+            {
+                try
+                {
+                    await AppSession.NetworkClient.DisconnectAsync();
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Network disconnect on close: {ex.Message}");
+                }
+            }
+        };
 
         ResumeLayout(false);
     }

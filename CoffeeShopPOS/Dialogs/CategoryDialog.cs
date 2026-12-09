@@ -1,5 +1,7 @@
-﻿using CoffeeShopPOS.Helpers;
+using CoffeeShopPOS.Data;
+using CoffeeShopPOS.Helpers;
 using CoffeeShopPOS.Models;
+using Microsoft.Data.SqlClient;
 
 namespace CoffeeShopPOS.Dialogs;
 
@@ -70,9 +72,16 @@ public partial class CategoryDialog : Form
             return;
         }
 
-        bool duplicate = _allCategories.Any(c =>
-            c.Id != (_existing?.Id ?? -1) &&
-            string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
+        bool duplicate;
+        try
+        {
+            duplicate = new CategoryRepository().NameExists(name, _existing?.Id ?? -1);
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "checking category name", this);
+            return;
+        }
         if (duplicate)
         {
             ValidationHelper.ShowValidationError(_nameError, "A category with this name already exists.");

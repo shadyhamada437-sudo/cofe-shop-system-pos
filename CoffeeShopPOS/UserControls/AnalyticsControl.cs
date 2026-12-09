@@ -1,17 +1,19 @@
-﻿using System.Drawing.Drawing2D;
+using System.Data;
+using System.Drawing.Drawing2D;
+using CoffeeShopPOS.Data;
 using CoffeeShopPOS.Helpers;
 using CoffeeShopPOS.Models;
+using CoffeeShopPOS.Services;
+using Microsoft.Data.SqlClient;
 
 namespace CoffeeShopPOS.UserControls;
 
 /// <summary>
-/// Sales analytics screen: date range + report type filters, KPI cards,
-/// a GDI+ chart and a report grid, all driven by <see cref="MockData.GetSales"/>.
-/// Only completed sales are counted (cancelled / refunded are excluded).
+/// Sales analytics screen driven by SQL Server aggregations, DataSet/DataTable via SqlDataAdapter,
+/// BindingSource data binding, and custom GDI+ visualization.
 /// </summary>
 public partial class AnalyticsControl : UserControl
 {
-    // ───────────── Chart model ─────────────
     private enum ChartKind { VerticalBars, HorizontalBars }
 
     private sealed record ChartPoint(string Label, decimal Value, Color? Color = null);
@@ -36,12 +38,21 @@ public partial class AnalyticsControl : UserControl
     private static readonly Font ChartLabelFont = new("Segoe UI", 8F, FontStyle.Regular);
     private static readonly Font ChartValueFont = new("Segoe UI", 8F, FontStyle.Bold);
 
+    private readonly AnalyticsRepository _analyticsRepo = new();
+    private readonly BackgroundAuditService _auditService = new();
+    private readonly BindingSource _bindingSource = new();
+    private CancellationTokenSource? _auditCts;
+
     // ───────────── Controls ─────────────
     private readonly DateTimePicker _fromPicker = new();
     private readonly DateTimePicker _toPicker = new();
     private readonly ComboBox _reportCombo = new();
     private readonly Button _generateButton = new() { Text = "📊 Generate Report" };
-    private readonly Button _exportButton = new() { Text = "📥 Export" };
+    private readonly Button _exportButton = new() { Text = "📥 Export CSV" };
+    private readonly Button _runAuditButton = new() { Text = "⚡ Run Full Audit (Async)" };
+    private readonly Button _cancelAuditButton = new() { Text = "⏹ Cancel" };
+    private readonly ProgressBar _auditProgressBar = new();
+    private readonly Label _auditStatusLabel = new();
     private readonly BufferedPanel _chartPanel = new();
     private readonly DataGridView _grid = new();
     private Label _revenueValue = null!;
@@ -59,7 +70,7 @@ public partial class AnalyticsControl : UserControl
     private bool _showLegend;
 
     private string Currency =>
-        string.IsNullOrWhiteSpace(MockData.Settings.Currency) ? "$" : MockData.Settings.Currency;
+        string.IsNullOrWhiteSpace(AppSession.Settings.Currency) ? "$" : AppSession.Settings.Currency;
 
     public AnalyticsControl()
     {
@@ -76,25 +87,31 @@ public partial class AnalyticsControl : UserControl
         _toPicker.Value = DateTime.Today;
         _reportCombo.SelectedIndex = 0;
 
-        GenerateReport();
+        _ = GenerateReportAsync();
+        VisibleChanged += (_, _) => { if (Visible) _ = GenerateReportAsync(); };
+        Disposed += (_, _) =>
+        {
+            _auditCts?.Cancel();
+            _auditCts?.Dispose();
+            _bindingSource.Dispose();
+        };
     }
 
     // ───────────── Layout ─────────────
     private void BuildLayout()
     {
-        // Report grid (fills remaining space)
         ThemeManager.StyleDataGridView(_grid);
         _grid.Dock = DockStyle.Fill;
+        _grid.AutoGenerateColumns = true;
+        _grid.DataSource = _bindingSource;
         UIHelper.SetDoubleBuffered(_grid);
 
-        // Chart
         _chartPanel.Dock = DockStyle.Fill;
         _chartPanel.BackColor = ThemeManager.CardBackground;
         _chartPanel.Paint += ChartPanel_Paint;
         var chartWrap = new Panel { Dock = DockStyle.Top, Height = 312, Padding = new Padding(0, 0, 0, 12) };
         chartWrap.Controls.Add(_chartPanel);
 
-        // KPI row
         var kpiTable = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -110,7 +127,6 @@ public partial class AnalyticsControl : UserControl
         var kpiWrap = new Panel { Dock = DockStyle.Top, Height = 114, Padding = new Padding(0, 0, 0, 14) };
         kpiWrap.Controls.Add(kpiTable);
 
-        // Top bar
         var title = new Label
         {
             Text = "📈 Sales Analytics",
@@ -134,18 +150,17 @@ public partial class AnalyticsControl : UserControl
         ThemeManager.StyleComboBox(_reportCombo);
         _reportCombo.Width = 230;
         _reportCombo.Margin = new Padding(0, 4, 16, 0);
+        _reportCombo.SelectedIndexChanged += (_, _) => _ = GenerateReportAsync();
 
         ThemeManager.StyleButton(_generateButton, true);
         _generateButton.Size = new Size(170, 36);
         _generateButton.Margin = new Padding(0, 0, 12, 0);
-        _generateButton.Click += (_, _) => GenerateReport();
+        _generateButton.Click += async (_, _) => await GenerateReportAsync();
 
         ThemeManager.StyleButton(_exportButton, false);
-        _exportButton.Size = new Size(110, 36);
+        _exportButton.Size = new Size(130, 36);
         _exportButton.Margin = new Padding(0);
-        _exportButton.Click += (_, _) =>
-            MessageBox.Show("Export feature coming in next version", "Export",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
+        _exportButton.Click += (_, _) => ExportCurrentReportCsv();
 
         var filters = new FlowLayoutPanel
         {
@@ -167,10 +182,62 @@ public partial class AnalyticsControl : UserControl
         topBar.Controls.Add(filters);
         topBar.Controls.Add(title);
 
-        // Fill control first, then top-docked controls (last added is docked first / topmost).
+        // ───────────── Async Background Audit & Progress Bar ─────────────
+        var auditCard = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 58,
+            BackColor = ThemeManager.CardBackground,
+            Padding = new Padding(12, 10, 12, 10)
+        };
+        auditCard.Paint += (_, e) =>
+        {
+            using var pen = new Pen(ThemeManager.Border);
+            e.Graphics.DrawRectangle(pen, 0, 0, auditCard.Width - 1, auditCard.Height - 1);
+        };
+
+        ThemeManager.StylePrimaryButton(_runAuditButton);
+        _runAuditButton.Size = new Size(195, 34);
+        _runAuditButton.Location = new Point(12, 12);
+        _runAuditButton.Click += RunAuditButton_Click;
+
+        ThemeManager.StyleDangerButton(_cancelAuditButton);
+        _cancelAuditButton.Size = new Size(96, 34);
+        _cancelAuditButton.Location = new Point(216, 12);
+        _cancelAuditButton.Enabled = false;
+        _cancelAuditButton.Click += CancelAuditButton_Click;
+
+        _auditProgressBar.Minimum = 0;
+        _auditProgressBar.Maximum = 100;
+        _auditProgressBar.Value = 0;
+        _auditProgressBar.Style = ProgressBarStyle.Continuous;
+        _auditProgressBar.Size = new Size(210, 22);
+        _auditProgressBar.Location = new Point(324, 18);
+
+        _auditStatusLabel.Text = "Ready — Background multi-report & inventory audit idle.";
+        _auditStatusLabel.Font = ThemeManager.SmallBoldFont;
+        _auditStatusLabel.ForeColor = ThemeManager.SecondaryText;
+        _auditStatusLabel.AutoSize = false;
+        _auditStatusLabel.AutoEllipsis = true;
+        _auditStatusLabel.Location = new Point(546, 18);
+        _auditStatusLabel.Size = new Size(340, 24);
+        _auditStatusLabel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        auditCard.Resize += (_, _) =>
+        {
+            _auditStatusLabel.Width = Math.Max(180, auditCard.Width - 560);
+        };
+
+        auditCard.Controls.AddRange(new Control[]
+        {
+            _runAuditButton, _cancelAuditButton, _auditProgressBar, _auditStatusLabel
+        });
+        var auditWrap = new Panel { Dock = DockStyle.Top, Height = 70, Padding = new Padding(0, 0, 0, 12) };
+        auditWrap.Controls.Add(auditCard);
+
         Controls.Add(_grid);
         Controls.Add(chartWrap);
         Controls.Add(kpiWrap);
+        Controls.Add(auditWrap);
         Controls.Add(topBar);
     }
 
@@ -221,8 +288,8 @@ public partial class AnalyticsControl : UserControl
         return card;
     }
 
-    // ───────────── Report generation ─────────────
-    private void GenerateReport()
+    // ───────────── Report generation (Async) ─────────────
+    private async Task GenerateReportAsync()
     {
         var from = _fromPicker.Value.Date;
         var to = _toPicker.Value.Date;
@@ -233,74 +300,151 @@ public partial class AnalyticsControl : UserControl
             return;
         }
 
-        var end = to.AddDays(1);
-        var sales = MockData.GetSales()
-            .Where(s => s.Status == SaleStatus.Completed && s.DateTime >= from && s.DateTime < end)
-            .ToList();
+        int reportIndex = _reportCombo.SelectedIndex;
+        if (reportIndex < 0)
+            return;
 
-        UpdateKpis(sales);
-
-        _grid.SuspendLayout();
-        _grid.Rows.Clear();
-        _grid.Columns.Clear();
-
-        switch (_reportCombo.SelectedIndex)
+        _generateButton.Enabled = false;
+        ReportResult result;
+        try
         {
-            case 1: BuildPeriodReport(sales, "Week", "Weekly Sales", "Week Starting",
-                d => d.AddDays(-(((int)d.DayOfWeek + 6) % 7)),
-                d => $"{d:MMM dd} – {d.AddDays(6):MMM dd}", d => $"{d:MMM dd}"); break;
-            case 2: BuildPeriodReport(sales, "Month", "Monthly Sales", "Month",
-                d => new DateTime(d.Year, d.Month, 1),
-                d => $"{d:MMMM yyyy}", d => $"{d:MMM yy}"); break;
-            case 3: BuildByProduct(sales); break;
-            case 4: BuildByCategory(sales); break;
-            case 5: BuildByPayment(sales); break;
-            case 6: BuildBestSelling(sales); break;
-            case 7: BuildCashierSummary(sales); break;
-            default: BuildPeriodReport(sales, "Date", "Daily Sales", "Date",
-                d => d.Date, d => $"{d:ddd, MMM dd yyyy}", d => $"{d:MM/dd}"); break;
+            result = await Task.Run(() => _analyticsRepo.GenerateReport(from, to, reportIndex));
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "generating analytics report", FindForm());
+            return;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(FindForm(), $"Failed to generate report:\n{ex.Message}", "Report Error",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+        finally
+        {
+            if (!IsDisposed)
+                _generateButton.Enabled = true;
         }
 
-        _grid.ResumeLayout();
+        if (IsDisposed)
+            return;
+
+        _revenueValue.Text = Money(result.TotalRevenue);
+        _transactionsValue.Text = result.TotalTransactions.ToString();
+        _avgValue.Text = Money(result.AvgValue);
+        _bestSellerValue.Text = result.BestSeller;
+
+        // Add calculated % of Total column when Payment Method report is selected
+        if (reportIndex == 5 && !result.Table.Columns.Contains("PercentOfTotal"))
+        {
+            result.Table.Columns.Add("PercentOfTotal", typeof(string));
+            foreach (DataRow row in result.Table.Rows)
+            {
+                decimal rev = Convert.ToDecimal(row["Revenue"]);
+                decimal pct = result.TotalRevenue > 0 ? rev / result.TotalRevenue * 100m : 0m;
+                row["PercentOfTotal"] = $"{pct:0.0}%";
+            }
+        }
+
+        // Bind DataTable to DataGridView via BindingSource
+        _bindingSource.DataSource = result.Table;
+        FormatBoundGridColumns(reportIndex);
+
+        BuildChartFromTable(result.Table, reportIndex);
         _chartPanel.Invalidate();
     }
 
-    private void UpdateKpis(List<Sale> sales)
+    private void FormatBoundGridColumns(int reportIndex)
     {
-        decimal revenue = sales.Sum(s => s.Total);
-        int count = sales.Count;
-        decimal avg = count > 0 ? revenue / count : 0m;
-
-        var best = sales.SelectMany(s => s.Items)
-            .GroupBy(i => i.ProductName)
-            .Select(g => new { Name = g.Key, Qty = g.Sum(i => i.Quantity) })
-            .OrderByDescending(x => x.Qty)
-            .FirstOrDefault();
-
-        _revenueValue.Text = Money(revenue);
-        _transactionsValue.Text = count.ToString();
-        _avgValue.Text = Money(avg);
-        _bestSellerValue.Text = best?.Name ?? "—";
-    }
-
-    private string Money(decimal value, string format = "N2") => Currency + value.ToString(format);
-
-    // ───────────── Report builders ─────────────
-    private void AddColumns(params (string Header, bool RightAlign)[] columns)
-    {
-        foreach (var (header, right) in columns)
+        foreach (DataGridViewColumn col in _grid.Columns)
         {
-            var col = new DataGridViewTextBoxColumn
+            col.SortMode = DataGridViewColumnSortMode.NotSortable;
+            if (col.Name is "Revenue" or "AvgOrder")
             {
-                HeaderText = header,
-                SortMode = DataGridViewColumnSortMode.NotSortable
-            };
-            if (right)
+                col.DefaultCellStyle.Format = $"{Currency}#,##0.00";
+                col.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+                col.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
+            }
+            else if (col.Name is "Transactions" or "QtySold" or "Products" or "PercentOfTotal")
             {
                 col.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
                 col.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
             }
-            _grid.Columns.Add(col);
+
+            if (col.Name == "SaleDay") col.HeaderText = "Date";
+            else if (col.Name == "WeekStart") col.HeaderText = "Week Starting";
+            else if (col.Name == "MonthStart") { col.HeaderText = "Month"; col.DefaultCellStyle.Format = "MMMM yyyy"; }
+            else if (col.Name == "QtySold") col.HeaderText = "Qty Sold";
+            else if (col.Name == "AvgOrder") col.HeaderText = "Avg Order";
+            else if (col.Name == "PercentOfTotal") col.HeaderText = "% of Total";
+        }
+    }
+
+    private void BuildChartFromTable(DataTable table, int reportIndex)
+    {
+        var points = new List<ChartPoint>();
+        var paymentColors = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Cash"] = ThemeManager.Success,
+            ["Card"] = BlueAccent,
+            ["Other"] = ThemeManager.Warning
+        };
+
+        switch (reportIndex)
+        {
+            case 1: // Weekly
+                foreach (DataRow r in table.Rows)
+                    points.Add(new ChartPoint($"{Convert.ToDateTime(r["WeekStart"]):MMM dd}", Convert.ToDecimal(r["Revenue"])));
+                SetChart("Weekly Sales — Revenue", "Week Starting", $"Revenue ({Currency})", ChartKind.VerticalBars, points, true);
+                break;
+
+            case 2: // Monthly
+                foreach (DataRow r in table.Rows)
+                    points.Add(new ChartPoint($"{Convert.ToDateTime(r["MonthStart"]):MMM yy}", Convert.ToDecimal(r["Revenue"])));
+                SetChart("Monthly Sales — Revenue", "Month", $"Revenue ({Currency})", ChartKind.VerticalBars, points, true);
+                break;
+
+            case 3: // By Product
+                foreach (DataRow r in table.AsEnumerable().Take(10))
+                    points.Add(new ChartPoint(r["Product"].ToString() ?? "", Convert.ToDecimal(r["Revenue"])));
+                SetChart("Sales by Product — Revenue", $"Revenue ({Currency})", "Product", ChartKind.HorizontalBars, points, true);
+                break;
+
+            case 4: // By Category
+                foreach (DataRow r in table.Rows)
+                    points.Add(new ChartPoint(r["Category"].ToString() ?? "", Convert.ToDecimal(r["Revenue"])));
+                SetChart("Sales by Category — Revenue", $"Revenue ({Currency})", "Category", ChartKind.HorizontalBars, points, true);
+                break;
+
+            case 5: // Payment Method
+                foreach (DataRow r in table.Rows)
+                {
+                    string m = r["Method"].ToString() ?? "";
+                    points.Add(new ChartPoint(m, Convert.ToDecimal(r["Revenue"]),
+                        paymentColors.TryGetValue(m, out Color c) ? c : ThemeManager.Primary));
+                }
+                SetChart("Sales by Payment Method — Revenue", "Payment Method", $"Revenue ({Currency})",
+                    ChartKind.VerticalBars, points, true, legend: true);
+                break;
+
+            case 6: // Best Selling
+                foreach (DataRow r in table.Rows)
+                    points.Add(new ChartPoint(r["Product"].ToString() ?? "", Convert.ToDecimal(r["QtySold"])));
+                SetChart("Best-Selling Products — Quantity Sold", "Quantity Sold", "Product", ChartKind.HorizontalBars, points, false);
+                break;
+
+            case 7: // Cashier Summary
+                foreach (DataRow r in table.Rows)
+                    points.Add(new ChartPoint(r["Cashier"].ToString() ?? "", Convert.ToDecimal(r["Revenue"])));
+                SetChart("Cashier Summary — Revenue", "Cashier", $"Revenue ({Currency})", ChartKind.VerticalBars, points, true);
+                break;
+
+            default: // Daily
+                foreach (DataRow r in table.Rows)
+                    points.Add(new ChartPoint($"{Convert.ToDateTime(r["SaleDay"]):MM/dd}", Convert.ToDecimal(r["Revenue"])));
+                SetChart("Daily Sales — Revenue", "Date", $"Revenue ({Currency})", ChartKind.VerticalBars, points, true);
+                break;
         }
     }
 
@@ -316,121 +460,40 @@ public partial class AnalyticsControl : UserControl
         _showLegend = legend;
     }
 
-    /// <summary>Daily / weekly / monthly revenue grouped by a period key.</summary>
-    private void BuildPeriodReport(List<Sale> sales, string periodHeader, string title, string xTitle,
-        Func<DateTime, DateTime> keyOf, Func<DateTime, string> gridLabel, Func<DateTime, string> chartLabel)
+    private string Money(decimal value, string format = "N2") => Currency + value.ToString(format);
+
+    private void ExportCurrentReportCsv()
     {
-        AddColumns((periodHeader, false), ("Transactions", true), ("Revenue", true));
-
-        var groups = sales
-            .GroupBy(s => keyOf(s.DateTime))
-            .OrderBy(g => g.Key)
-            .Select(g => new { Key = g.Key, Count = g.Count(), Revenue = g.Sum(s => s.Total) })
-            .ToList();
-
-        foreach (var g in groups)
-            _grid.Rows.Add(gridLabel(g.Key), g.Count, Money(g.Revenue));
-
-        SetChart($"{title} — Revenue", xTitle, $"Revenue ({Currency})", ChartKind.VerticalBars,
-            groups.Select(g => new ChartPoint(chartLabel(g.Key), g.Revenue)).ToList(), true);
-    }
-
-    private sealed record ProductAgg(string Name, string Category, int Qty, decimal Revenue);
-
-    private List<ProductAgg> AggregateProducts(List<Sale> sales)
-    {
-        var productMap = MockData.GetProducts().ToDictionary(p => p.Id);
-        return sales.SelectMany(s => s.Items)
-            .GroupBy(i => i.ProductId)
-            .Select(g => new ProductAgg(
-                g.First().ProductName,
-                productMap.TryGetValue(g.Key, out var p) ? p.CategoryName : "Unknown",
-                g.Sum(i => i.Quantity),
-                g.Sum(i => i.LineTotal)))
-            .ToList();
-    }
-
-    private void BuildByProduct(List<Sale> sales)
-    {
-        AddColumns(("Product", false), ("Category", false), ("Qty Sold", true), ("Revenue", true));
-        var rows = AggregateProducts(sales).OrderByDescending(p => p.Revenue).ToList();
-        foreach (var r in rows)
-            _grid.Rows.Add(r.Name, r.Category, r.Qty, Money(r.Revenue));
-
-        SetChart("Sales by Product — Revenue", $"Revenue ({Currency})", "Product", ChartKind.HorizontalBars,
-            rows.Take(10).Select(r => new ChartPoint(r.Name, r.Revenue)).ToList(), true);
-    }
-
-    private void BuildByCategory(List<Sale> sales)
-    {
-        AddColumns(("Category", false), ("Products", true), ("Qty Sold", true), ("Revenue", true));
-        var rows = AggregateProducts(sales)
-            .GroupBy(p => p.Category)
-            .Select(g => new { Category = g.Key, Products = g.Count(), Qty = g.Sum(p => p.Qty), Revenue = g.Sum(p => p.Revenue) })
-            .OrderByDescending(r => r.Revenue)
-            .ToList();
-        foreach (var r in rows)
-            _grid.Rows.Add(r.Category, r.Products, r.Qty, Money(r.Revenue));
-
-        SetChart("Sales by Category — Revenue", $"Revenue ({Currency})", "Category", ChartKind.HorizontalBars,
-            rows.Select(r => new ChartPoint(r.Category, r.Revenue)).ToList(), true);
-    }
-
-    private void BuildByPayment(List<Sale> sales)
-    {
-        AddColumns(("Method", false), ("Transactions", true), ("Revenue", true), ("% of Total", true));
-        decimal total = sales.Sum(s => s.Total);
-        var colors = new Dictionary<PaymentMethod, Color>
+        if (_bindingSource.DataSource is not DataTable table || table.Rows.Count == 0)
         {
-            [PaymentMethod.Cash] = ThemeManager.Success,
-            [PaymentMethod.Card] = BlueAccent,
-            [PaymentMethod.Other] = ThemeManager.Warning
-        };
-
-        var points = new List<ChartPoint>();
-        foreach (var method in new[] { PaymentMethod.Cash, PaymentMethod.Card, PaymentMethod.Other })
-        {
-            var subset = sales.Where(s => s.PaymentMethod == method).ToList();
-            decimal revenue = subset.Sum(s => s.Total);
-            decimal pct = total > 0 ? revenue / total * 100m : 0m;
-            _grid.Rows.Add(method.ToString(), subset.Count, Money(revenue), $"{pct:0.0}%");
-            points.Add(new ChartPoint(method.ToString(), revenue, colors[method]));
+            MessageBox.Show("No report rows to export.", "Export CSV", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
         }
 
-        // An all-zero chart is meaningless; let the paint handler show the empty message.
-        if (total <= 0) points.Clear();
-        SetChart("Sales by Payment Method — Revenue", "Payment Method", $"Revenue ({Currency})",
-            ChartKind.VerticalBars, points, true, legend: true);
-    }
+        using var sfd = new SaveFileDialog
+        {
+            Filter = "CSV files (*.csv)|*.csv",
+            FileName = $"CoffeeShopPOS_Report_{DateTime.Now:yyyyMMdd_HHmm}.csv"
+        };
+        if (sfd.ShowDialog(FindForm()) != DialogResult.OK) return;
 
-    private void BuildBestSelling(List<Sale> sales)
-    {
-        AddColumns(("Rank", false), ("Product", false), ("Category", false), ("Qty Sold", true));
-        var rows = AggregateProducts(sales)
-            .OrderByDescending(p => p.Qty).ThenByDescending(p => p.Revenue)
-            .Take(10).ToList();
-
-        int rank = 1;
-        foreach (var r in rows)
-            _grid.Rows.Add(rank++, r.Name, r.Category, r.Qty);
-
-        SetChart("Best-Selling Products — Quantity Sold", "Quantity Sold", "Product", ChartKind.HorizontalBars,
-            rows.Select(r => new ChartPoint(r.Name, r.Qty)).ToList(), false);
-    }
-
-    private void BuildCashierSummary(List<Sale> sales)
-    {
-        AddColumns(("Cashier", false), ("Transactions", true), ("Revenue", true), ("Avg Order", true));
-        var rows = sales
-            .GroupBy(s => s.CashierName)
-            .Select(g => new { Cashier = g.Key, Count = g.Count(), Revenue = g.Sum(s => s.Total) })
-            .OrderByDescending(r => r.Revenue)
-            .ToList();
-        foreach (var r in rows)
-            _grid.Rows.Add(r.Cashier, r.Count, Money(r.Revenue), Money(r.Count > 0 ? r.Revenue / r.Count : 0m));
-
-        SetChart("Cashier Summary — Revenue", "Cashier", $"Revenue ({Currency})", ChartKind.VerticalBars,
-            rows.Select(r => new ChartPoint(r.Cashier, r.Revenue)).ToList(), true);
+        try
+        {
+            var lines = new List<string>
+            {
+                string.Join(",", table.Columns.Cast<DataColumn>().Select(c => $"\"{c.ColumnName}\""))
+            };
+            foreach (DataRow row in table.Rows)
+            {
+                lines.Add(string.Join(",", row.ItemArray.Select(v => $"\"{v?.ToString()?.Replace("\"", "\"\"")}\"")));
+            }
+            File.WriteAllLines(sfd.FileName, lines);
+            MessageBox.Show("Report exported successfully!", "Export CSV", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Could not export report: {ex.Message}", "Export CSV", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     // ───────────── Chart painting ─────────────
@@ -518,7 +581,6 @@ public partial class AnalyticsControl : UserControl
         using var centerFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near };
         using var valueFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Far };
 
-        // Horizontal gridlines + Y labels
         const int steps = 5;
         for (int i = 0; i <= steps; i++)
         {
@@ -530,7 +592,6 @@ public partial class AnalyticsControl : UserControl
         g.DrawLine(axisPen, plot.Left, plot.Top, plot.Left, plot.Bottom);
         g.DrawLine(axisPen, plot.Left, plot.Bottom, plot.Right, plot.Bottom);
 
-        // Bars
         int n = _points.Count;
         float slot = plot.Width / (float)n;
         float barW = Math.Min(slot * 0.6f, 72f);
@@ -553,7 +614,6 @@ public partial class AnalyticsControl : UserControl
             }
         }
 
-        // Axis titles
         g.DrawString(_xAxisTitle, ChartLabelFont, mainBrush,
             new RectangleF(plot.Left, bounds.Height - 24, plot.Width, 18), centerFmt);
         DrawRotatedTitle(g, _yAxisTitle, 12, plot.Top + plot.Height / 2f, mainBrush);
@@ -582,7 +642,6 @@ public partial class AnalyticsControl : UserControl
         using var centerFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near };
         using var valueFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
 
-        // Vertical gridlines + X labels
         const int steps = 5;
         for (int i = 0; i <= steps; i++)
         {
@@ -594,7 +653,6 @@ public partial class AnalyticsControl : UserControl
         g.DrawLine(axisPen, plot.Left, plot.Top, plot.Left, plot.Bottom);
         g.DrawLine(axisPen, plot.Left, plot.Bottom, plot.Right, plot.Bottom);
 
-        // Bars
         int n = _points.Count;
         float slot = plot.Height / (float)n;
         float barH = Math.Min(slot * 0.6f, 30f);
@@ -613,7 +671,6 @@ public partial class AnalyticsControl : UserControl
                 new RectangleF(bar.Right + 6, cy - 10, 80, 20), valueFmt);
         }
 
-        // Axis titles
         g.DrawString(_xAxisTitle, ChartLabelFont, mainBrush,
             new RectangleF(plot.Left, bounds.Height - 24, plot.Width, 18), centerFmt);
         DrawRotatedTitle(g, _yAxisTitle, 12, plot.Top + plot.Height / 2f, mainBrush);
@@ -628,5 +685,131 @@ public partial class AnalyticsControl : UserControl
         g.DrawString(text, ChartLabelFont, brush, 0, 0, fmt);
         g.Restore(state);
     }
-}
 
+    // ───────────── Multithreaded Background Audit (Progress + Cancellation) ─────────────
+
+    private async void RunAuditButton_Click(object? sender, EventArgs e)
+    {
+        var from = _fromPicker.Value.Date;
+        var to = _toPicker.Value.Date;
+        if (from > to)
+        {
+            MessageBox.Show(FindForm(), "The 'From' date must be on or before the 'To' date.", "Invalid Date Range",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        _auditCts?.Dispose();
+        _auditCts = new CancellationTokenSource();
+        CancellationToken token = _auditCts.Token;
+
+        _runAuditButton.Enabled = false;
+        _cancelAuditButton.Enabled = true;
+        _auditProgressBar.Value = 0;
+        SetAuditStatusSafe("Processing: Launching worker threads...", ThemeManager.Primary);
+
+        var progress = new Progress<AuditProgress>(p =>
+        {
+            if (IsDisposed) return;
+            _auditProgressBar.Value = Math.Clamp(p.Percentage, 0, 100);
+            Color stateColor = p.State == "Completed" ? ThemeManager.Success : ThemeManager.Primary;
+            SetAuditStatusSafe($"{p.State}: {p.Message}", stateColor);
+        });
+
+        try
+        {
+            AuditSummary summary = await _auditService.RunFullAuditAsync(from, to, progress, token);
+
+            if (IsDisposed) return;
+
+            _auditProgressBar.Value = 100;
+            SetAuditStatusSafe(
+                $"Completed: {summary.ReportsProcessed} reports & {summary.ProductsChecked} products audited ({summary.LowStockProducts} low-stock) in {summary.Elapsed.TotalSeconds:0.00}s.",
+                ThemeManager.Success);
+
+            string detailText =
+                $"Full Background Sales & Inventory Audit Completed!\n\n" +
+                $"• Reports Analyzed: {summary.ReportsProcessed}\n" +
+                $"• Total Rows Processed: {summary.TotalRowsAnalyzed}\n" +
+                $"• Products Checked (Worker Thread): {summary.ProductsChecked}\n" +
+                $"• Low-Stock Products (<=10): {summary.LowStockProducts}\n" +
+                $"• Total Revenue in Range: {Money(summary.TotalRevenue)} ({summary.TotalTransactions} txn)\n" +
+                $"• Duration: {summary.Elapsed.TotalSeconds:0.00} seconds";
+
+            MessageBox.Show(FindForm(), detailText, "Background Audit Complete",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!IsDisposed)
+            {
+                SetAuditStatusSafe("Cancelled: Background audit was stopped safely by the user.", ThemeManager.Warning);
+            }
+        }
+        catch (SqlException ex)
+        {
+            if (!IsDisposed)
+            {
+                SetAuditStatusSafe($"Failed: Database error — {ex.Message}", ThemeManager.Danger);
+                DatabaseConnection.ShowError(ex, "running background sales & inventory audit", FindForm());
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed)
+            {
+                SetAuditStatusSafe($"Failed: {ex.Message}", ThemeManager.Danger);
+                MessageBox.Show(FindForm(), $"Background audit failed:\n{ex.Message}", "Audit Error",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            if (!IsDisposed)
+            {
+                _runAuditButton.Enabled = true;
+                _cancelAuditButton.Enabled = false;
+            }
+            _auditCts?.Dispose();
+            _auditCts = null;
+        }
+    }
+
+    private void CancelAuditButton_Click(object? sender, EventArgs e)
+    {
+        if (_auditCts == null || _auditCts.IsCancellationRequested)
+            return;
+
+        _cancelAuditButton.Enabled = false;
+        SetAuditStatusSafe("Cancelling background audit...", ThemeManager.Warning);
+        _auditCts.Cancel();
+    }
+
+    /// <summary>
+    /// Thread-safe helper using InvokeRequired / BeginInvoke to update the audit status label.
+    /// </summary>
+    private void SetAuditStatusSafe(string text, Color foreColor)
+    {
+        if (IsDisposed || Disposing) return;
+
+        if (_auditStatusLabel.InvokeRequired)
+        {
+            try
+            {
+                _auditStatusLabel.BeginInvoke(() => SetAuditStatusSafe(text, foreColor));
+            }
+            catch (ObjectDisposedException)
+            {
+                // Control already disposed.
+            }
+            catch (InvalidOperationException)
+            {
+                // Handle not created.
+            }
+            return;
+        }
+
+        _auditStatusLabel.Text = text;
+        _auditStatusLabel.ForeColor = foreColor;
+    }
+}

@@ -1,28 +1,17 @@
-﻿using CoffeeShopPOS.Helpers;
-using CoffeeShopPOS.Models;
 using System.Drawing.Drawing2D;
 using System.Globalization;
+using CoffeeShopPOS.Data;
+using CoffeeShopPOS.Helpers;
+using CoffeeShopPOS.Models;
+using Microsoft.Data.SqlClient;
 
 namespace CoffeeShopPOS.UserControls;
 
 /// <summary>
-/// Dashboard overview: KPI cards, GDI+ charts and summary grids (in-memory mock data).
+/// Dashboard overview: live SQL Server KPI cards, GDI+ charts and summary grids.
 /// </summary>
 public partial class DashboardControl : UserControl
 {
-    // ───────────── Mock chart data ─────────────
-    private static readonly (string Label, decimal Value)[] WeeklySales =
-    {
-        ("Mon", 820m), ("Tue", 940m), ("Wed", 760m), ("Thu", 1100m),
-        ("Fri", 1340m), ("Sat", 1680m), ("Sun", 1247.50m)
-    };
-
-    private static readonly (string Label, decimal Value)[] CategorySales =
-    {
-        ("Espresso", 1840m), ("Hot Coffee", 3120m), ("Iced Coffee", 2480m), ("Tea", 1260m),
-        ("Frappes", 1920m), ("Desserts", 980m), ("Bakery", 1150m)
-    };
-
     private static readonly Color[] CategoryColors =
     {
         ThemeManager.Primary,
@@ -34,8 +23,24 @@ public partial class DashboardControl : UserControl
         ControlPaint.Light(ThemeManager.Accent, 0.3f)
     };
 
+    private readonly AnalyticsRepository _analyticsRepo = new();
     private readonly DataGridView _recentGrid = new();
     private readonly DataGridView _bestGrid = new();
+    private ChartCanvas _weeklyCanvas = null!;
+    private ChartCanvas _categoryCanvas = null!;
+
+    private Label _todaySalesVal = null!;
+    private Label _txnsVal = null!;
+    private Label _avgOrderVal = null!;
+    private Label _productsVal = null!;
+    private Label _bestSellerVal = null!;
+    private Label _discountsVal = null!;
+
+    private List<ChartPointData> _weeklySales = new();
+    private List<ChartPointData> _categorySales = new();
+
+    private string Currency =>
+        string.IsNullOrWhiteSpace(AppSession.Settings.Currency) ? "$" : AppSession.Settings.Currency;
 
     public DashboardControl()
     {
@@ -71,30 +76,31 @@ public partial class DashboardControl : UserControl
             tlp.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 6f));
         tlp.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
-        var cards = new (string Title, string Value, Color Accent)[]
+        var specs = new (string Title, Color Accent, Action<Label> Assign)[]
         {
-            ("Today's Sales", "$1,247.50", ThemeManager.Success),
-            ("Transactions", "34", Color.FromArgb(74, 144, 217)),
-            ("Avg Order", "$36.69", ThemeManager.Primary),
-            ("Products", MockData.GetProducts().Count.ToString(), ThemeManager.Secondary),
-            ("Best Seller", "Cappuccino", ThemeManager.Warning),
-            ("Discounts", "$45.00", ThemeManager.Danger)
+            ("Today's Sales", ThemeManager.Success, lbl => _todaySalesVal = lbl),
+            ("Transactions", Color.FromArgb(74, 144, 217), lbl => _txnsVal = lbl),
+            ("Avg Order", ThemeManager.Primary, lbl => _avgOrderVal = lbl),
+            ("Products", ThemeManager.Secondary, lbl => _productsVal = lbl),
+            ("Best Seller", ThemeManager.Warning, lbl => _bestSellerVal = lbl),
+            ("Discounts", ThemeManager.Danger, lbl => _discountsVal = lbl)
         };
 
-        for (int i = 0; i < cards.Length; i++)
+        for (int i = 0; i < specs.Length; i++)
         {
-            var card = CreateKpiCard(cards[i].Title, cards[i].Value, cards[i].Accent);
-            card.Margin = new Padding(i == 0 ? 0 : 6, 0, i == cards.Length - 1 ? 0 : 6, 0);
+            var card = CreateKpiCard(specs[i].Title, "—", specs[i].Accent, out Label valLbl);
+            specs[i].Assign(valLbl);
+            card.Margin = new Padding(i == 0 ? 0 : 6, 0, i == specs.Length - 1 ? 0 : 6, 0);
             tlp.Controls.Add(card, i, 0);
         }
         return tlp;
     }
 
-    private static Panel CreateKpiCard(string title, string value, Color accent)
+    private static Panel CreateKpiCard(string title, string value, Color accent, out Label valueLabel)
     {
         var card = new Panel { Dock = DockStyle.Fill, BackColor = ThemeManager.CardBackground, MinimumSize = new Size(120, 90) };
 
-        var valueLabel = new Label
+        var valLbl = new Label
         {
             Text = value,
             Dock = DockStyle.Fill,
@@ -104,6 +110,8 @@ public partial class DashboardControl : UserControl
             TextAlign = ContentAlignment.BottomLeft,
             Padding = new Padding(14, 0, 4, 0)
         };
+        valueLabel = valLbl;
+
         var titleLabel = new Label
         {
             Text = title,
@@ -117,30 +125,30 @@ public partial class DashboardControl : UserControl
         };
         var strip = new Panel { Dock = DockStyle.Left, Width = 5, BackColor = accent };
 
-        card.Controls.Add(valueLabel);
+        card.Controls.Add(valLbl);
         card.Controls.Add(titleLabel);
         card.Controls.Add(strip);
 
-        // Shrink the value font if the text does not fit the card width.
         void Fit()
         {
             float size = 18F;
-            int avail = valueLabel.Width - valueLabel.Padding.Horizontal;
+            int avail = valLbl.Width - valLbl.Padding.Horizontal;
             if (avail <= 0) return;
             while (size > 10F)
             {
                 using var probe = new Font("Segoe UI", size, FontStyle.Bold);
-                if (TextRenderer.MeasureText(valueLabel.Text, probe).Width <= avail) break;
+                if (TextRenderer.MeasureText(valLbl.Text, probe).Width <= avail) break;
                 size -= 1F;
             }
-            if (Math.Abs(valueLabel.Font.Size - size) > 0.1f)
+            if (Math.Abs(valLbl.Font.Size - size) > 0.1f)
             {
-                var old = valueLabel.Font;
-                valueLabel.Font = new Font("Segoe UI", size, FontStyle.Bold);
+                var old = valLbl.Font;
+                valLbl.Font = new Font("Segoe UI", size, FontStyle.Bold);
                 old.Dispose();
             }
         }
-        valueLabel.SizeChanged += (_, _) => Fit();
+        valLbl.SizeChanged += (_, _) => Fit();
+        valLbl.TextChanged += (_, _) => Fit();
 
         card.Paint += (_, e) =>
         {
@@ -156,13 +164,13 @@ public partial class DashboardControl : UserControl
     {
         var tlp = CreateTwoColumnRow(290);
 
-        var weekly = new ChartCanvas();
-        weekly.Paint += PaintWeeklyChart;
-        tlp.Controls.Add(CreateSection("Weekly Sales", weekly, new Padding(0, 0, 8, 0)), 0, 0);
+        _weeklyCanvas = new ChartCanvas();
+        _weeklyCanvas.Paint += PaintWeeklyChart;
+        tlp.Controls.Add(CreateSection("Weekly Sales (Last 7 Days)", _weeklyCanvas, new Padding(0, 0, 8, 0)), 0, 0);
 
-        var category = new ChartCanvas();
-        category.Paint += PaintCategoryChart;
-        tlp.Controls.Add(CreateSection("Sales by Category", category, new Padding(8, 0, 0, 0)), 1, 0);
+        _categoryCanvas = new ChartCanvas();
+        _categoryCanvas.Paint += PaintCategoryChart;
+        tlp.Controls.Add(CreateSection("Sales by Category", _categoryCanvas, new Padding(8, 0, 0, 0)), 1, 0);
 
         return tlp;
     }
@@ -199,7 +207,6 @@ public partial class DashboardControl : UserControl
         return tlp;
     }
 
-    /// <summary>White bordered card with a title and a fill content control.</summary>
     private static Panel CreateSection(string title, Control content, Padding margin)
     {
         var panel = new Panel
@@ -251,7 +258,7 @@ public partial class DashboardControl : UserControl
         return (decimal)(nice * mag);
     }
 
-    private static string Money0(decimal v) => "$" + v.ToString("N0", CultureInfo.InvariantCulture);
+    private string Money0(decimal v) => Currency + v.ToString("N0", CultureInfo.InvariantCulture);
 
     private void PaintWeeklyChart(object? sender, PaintEventArgs e)
     {
@@ -260,13 +267,15 @@ public partial class DashboardControl : UserControl
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
+        if (_weeklySales.Count == 0) return;
+
         const int left = 52, right = 8, top = 20, bottom = 26;
         var plot = new Rectangle(left, top, ctl.ClientSize.Width - left - right, ctl.ClientSize.Height - top - bottom);
         if (plot.Width < 60 || plot.Height < 50) return;
 
-        decimal max = WeeklySales.Max(w => w.Value);
+        decimal max = Math.Max(4m, _weeklySales.Max(w => w.Value));
         decimal step = NiceStep(max / 4m);
-        decimal axisMax = Math.Ceiling(max / step) * step;
+        decimal axisMax = Math.Max(step, Math.Ceiling(max / step) * step);
         int lines = (int)(axisMax / step);
 
         using var gridPen = new Pen(Color.FromArgb(232, 232, 232));
@@ -284,21 +293,21 @@ public partial class DashboardControl : UserControl
                 new RectangleF(0, y - 9, left - 6, 18), rightFmt);
         }
 
-        float slot = plot.Width / (float)WeeklySales.Length;
+        float slot = plot.Width / (float)_weeklySales.Count;
         float barW = slot * 0.55f;
         using var barBrush = new SolidBrush(ThemeManager.Primary);
         using var textBrush = new SolidBrush(ThemeManager.MainText);
 
-        for (int i = 0; i < WeeklySales.Length; i++)
+        for (int i = 0; i < _weeklySales.Count; i++)
         {
-            float h = (float)(plot.Height * WeeklySales[i].Value / axisMax);
+            float h = (float)(plot.Height * _weeklySales[i].Value / axisMax);
             float x = plot.Left + i * slot + (slot - barW) / 2f;
             var bar = new RectangleF(x, plot.Bottom - h, barW, h);
             g.FillRectangle(barBrush, bar);
 
-            g.DrawString(Money0(WeeklySales[i].Value), valueFont, textBrush,
+            g.DrawString(Money0(_weeklySales[i].Value), valueFont, textBrush,
                 new RectangleF(x - 14, bar.Top - 16, barW + 28, 16), centerFmt);
-            g.DrawString(WeeklySales[i].Label, smallFont, axisBrush,
+            g.DrawString(_weeklySales[i].Label, smallFont, axisBrush,
                 new RectangleF(x - 14, plot.Bottom + 5, barW + 28, 16), centerFmt);
         }
 
@@ -313,43 +322,45 @@ public partial class DashboardControl : UserControl
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
+        if (_categorySales.Count == 0) return;
+
         using var labelFont = new Font("Segoe UI", 9F);
         using var valueFont = new Font("Segoe UI", 9F, FontStyle.Bold);
         using var labelBrush = new SolidBrush(ThemeManager.MainText);
         using var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
 
         int labelW = 0;
-        foreach (var c in CategorySales)
+        foreach (var c in _categorySales)
             labelW = Math.Max(labelW, TextRenderer.MeasureText(c.Label, labelFont).Width);
         labelW += 10;
-        const int valueW = 62;
+        const int valueW = 68;
 
         var area = new Rectangle(0, 2, ctl.ClientSize.Width, ctl.ClientSize.Height - 4);
         int barAreaW = area.Width - labelW - valueW;
         if (barAreaW < 40 || area.Height < 40) return;
 
-        decimal max = CategorySales.Max(c => c.Value);
-        float rowH = area.Height / (float)CategorySales.Length;
+        decimal max = Math.Max(1m, _categorySales.Max(c => c.Value));
+        float rowH = area.Height / (float)_categorySales.Count;
         float barH = Math.Min(rowH * 0.62f, 26f);
 
-        for (int i = 0; i < CategorySales.Length; i++)
+        for (int i = 0; i < _categorySales.Count; i++)
         {
             float y = area.Top + i * rowH;
             float cy = y + rowH / 2f;
-            g.DrawString(CategorySales[i].Label, labelFont, labelBrush,
+            g.DrawString(_categorySales[i].Label, labelFont, labelBrush,
                 new RectangleF(0, y, labelW, rowH), leftFmt);
 
-            float len = Math.Max(2f, (float)(barAreaW * CategorySales[i].Value / max));
+            float len = Math.Max(2f, (float)(barAreaW * _categorySales[i].Value / max));
             var rect = new RectangleF(labelW, cy - barH / 2f, len, barH);
             using var brush = new SolidBrush(CategoryColors[i % CategoryColors.Length]);
             g.FillRectangle(brush, rect);
 
-            g.DrawString(Money0(CategorySales[i].Value), valueFont, labelBrush,
+            g.DrawString(Money0(_categorySales[i].Value), valueFont, labelBrush,
                 new RectangleF(rect.Right + 6, y, valueW + 20, rowH), leftFmt);
         }
     }
 
-    // ───────────── Grids ─────────────
+    // ───────────── Grids & DB Refresh ─────────────
 
     private static void ConfigureGrid(DataGridView dgv, params (string Name, int Weight)[] columns)
     {
@@ -378,19 +389,41 @@ public partial class DashboardControl : UserControl
         }
     }
 
-    /// <summary>Reloads the grids from the shared mock data (also called when the page becomes visible).</summary>
+    /// <summary>Reloads KPIs, GDI+ chart data, and summary grids from SQL Server.</summary>
     public void RefreshData()
     {
+        DashboardSummary summary;
+        try
+        {
+            summary = _analyticsRepo.GetDashboardSummary();
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading dashboard statistics", FindForm());
+            return;
+        }
+
+        _todaySalesVal.Text = Currency + summary.TodaySales.ToString("N2", CultureInfo.InvariantCulture);
+        _txnsVal.Text = summary.TodayTransactions.ToString();
+        _avgOrderVal.Text = Currency + summary.AvgOrderValue.ToString("N2", CultureInfo.InvariantCulture);
+        _productsVal.Text = summary.AvailableProducts.ToString();
+        _bestSellerVal.Text = summary.BestSellerName;
+        _discountsVal.Text = Currency + summary.TodayDiscounts.ToString("N2", CultureInfo.InvariantCulture);
+
+        _weeklySales = summary.WeeklySales;
+        _categorySales = summary.CategorySales;
+        _weeklyCanvas?.Invalidate();
+        _categoryCanvas?.Invalidate();
+
         // Recent transactions
         _recentGrid.Rows.Clear();
-        var recent = MockData.GetSales().OrderByDescending(s => s.DateTime).Take(7);
-        foreach (var s in recent)
+        foreach (var s in summary.RecentSales)
         {
             int idx = _recentGrid.Rows.Add(
                 s.TransactionId,
-                s.DateTime.ToString("MMM dd, hh:mm tt", CultureInfo.InvariantCulture),
-                s.Items.Sum(i => i.Quantity),
-                "$" + s.Total.ToString("N2", CultureInfo.InvariantCulture),
+                s.SaleDateTime.ToString("MMM dd, hh:mm tt", CultureInfo.InvariantCulture),
+                s.ItemCount,
+                Currency + s.Total.ToString("N2", CultureInfo.InvariantCulture),
                 s.Status.ToString());
 
             var cell = _recentGrid.Rows[idx].Cells["Status"];
@@ -409,33 +442,17 @@ public partial class DashboardControl : UserControl
 
         // Best selling products
         _bestGrid.Rows.Clear();
-        var products = MockData.GetProducts();
-        var top = MockData.GetSales()
-            .Where(s => s.Status == SaleStatus.Completed)
-            .SelectMany(s => s.Items)
-            .GroupBy(i => i.ProductId)
-            .Select(g => new
-            {
-                Name = g.First().ProductName,
-                Category = products.FirstOrDefault(p => p.Id == g.Key)?.CategoryName ?? "-",
-                Qty = g.Sum(i => i.Quantity),
-                Revenue = g.Sum(i => i.LineTotal)
-            })
-            .OrderByDescending(x => x.Qty).ThenByDescending(x => x.Revenue)
-            .Take(5)
-            .ToList();
-
-        for (int i = 0; i < top.Count; i++)
+        for (int i = 0; i < summary.BestProducts.Count; i++)
         {
+            var top = summary.BestProducts[i];
             int idx = _bestGrid.Rows.Add(
                 "#" + (i + 1),
-                top[i].Name,
-                top[i].Category,
-                top[i].Qty,
-                "$" + top[i].Revenue.ToString("N2", CultureInfo.InvariantCulture));
+                top.Name,
+                top.Category,
+                top.QtySold,
+                Currency + top.Revenue.ToString("N2", CultureInfo.InvariantCulture));
             _bestGrid.Rows[idx].Cells["Revenue"].Style.Alignment = DataGridViewContentAlignment.MiddleRight;
         }
         _bestGrid.ClearSelection();
     }
 }
-

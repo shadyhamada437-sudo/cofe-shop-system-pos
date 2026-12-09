@@ -1,7 +1,7 @@
+using CoffeeShopPOS.Data;
 using CoffeeShopPOS.Dialogs;
 using CoffeeShopPOS.Forms;
 using CoffeeShopPOS.Helpers;
-using CoffeeShopPOS.Models;
 using CoffeeShopPOS.UserControls;
 
 namespace CoffeeShopPOS;
@@ -13,9 +13,21 @@ static class Program
     {
         ApplicationConfiguration.Initialize();
 
+        if (!DatabaseInitializer.EnsureDatabaseReady(out string dbMessage))
+        {
+            MessageBox.Show(
+                $"Could not initialize the SQL Server database:\n\n{dbMessage}\n\n" +
+                "Please ensure SQL Server / LocalDB is running or execute Database\\CoffeeShopPOS_Database.sql.",
+                "Database Connection Warning",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+
+        AppSession.RefreshSettings();
+
         if (args.Length > 0)
         {
-            MockData.CurrentCashier ??= MockData.GetCashiers()[0];
+            AppSession.CurrentCashier ??= SafeDefaultCashier();
             string target = Path.GetFileNameWithoutExtension(args[0].Trim()).ToLowerInvariant();
             switch (target)
             {
@@ -25,7 +37,10 @@ static class Program
                     return;
                 case "main":
                 case "mainform":
-                    Application.Run(new MainForm(MockData.GetCashiers()[0]));
+                    if (AppSession.CurrentCashier != null)
+                        Application.Run(new MainForm(AppSession.CurrentCashier));
+                    else
+                        Application.Run(new LoginForm());
                     return;
                 case "dashboard":
                 case "dashboardcontrol":
@@ -63,15 +78,34 @@ static class Program
                     Application.Run(new ProductDialog());
                     return;
                 case "categorydialog":
-                    Application.Run(new CategoryDialog(null, MockData.GetCategories()));
+                    Application.Run(new CategoryDialog(null, new CategoryRepository().GetAll()));
                     return;
                 case "saledetailsdialog":
-                    Application.Run(new SaleDetailsDialog(MockData.GetSales()[0]));
+                    var firstSale = new SaleRepository().GetAllHeaders().FirstOrDefault();
+                    if (firstSale != null)
+                    {
+                        var fullSale = new SaleRepository().GetByIdWithItems(firstSale.Id);
+                        if (fullSale != null)
+                            Application.Run(new SaleDetailsDialog(fullSale));
+                    }
                     return;
             }
         }
 
         Application.Run(new LoginForm());
+    }
+
+    private static Models.Cashier? SafeDefaultCashier()
+    {
+        try
+        {
+            return new CashierRepository().GetFirstOrDefault();
+        }
+        catch (Exception ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading default cashier");
+            return null;
+        }
     }
 
     private static void RunPage(UserControl page, string title)

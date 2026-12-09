@@ -1,11 +1,13 @@
-﻿using System.Drawing.Drawing2D;
+using System.Drawing.Drawing2D;
+using CoffeeShopPOS.Data;
 using CoffeeShopPOS.Helpers;
 using CoffeeShopPOS.Models;
+using Microsoft.Data.SqlClient;
 
 namespace CoffeeShopPOS.Forms;
 
 /// <summary>
-/// Coffee-themed login screen with mock authentication against MockData cashiers.
+/// Coffee-themed login screen authenticating against SQL Server via CashierRepository.
 /// </summary>
 public partial class LoginForm : Form
 {
@@ -251,9 +253,28 @@ public partial class LoginForm : Form
         string username = _usernameBox.Text.Trim();
         string password = _passwordBox.Text;
 
-        var cashier = MockData.GetCashiers().FirstOrDefault(c =>
-            string.Equals(c.Username, username, StringComparison.OrdinalIgnoreCase) &&
-            c.Password == password);
+        if (!ValidationHelper.IsRequired(username) || !ValidationHelper.IsRequired(password))
+        {
+            _errorLabel.Text = "Please enter both username and password.";
+            _errorLabel.Visible = true;
+            return;
+        }
+
+        Cashier? cashier;
+        try
+        {
+            cashier = new CashierRepository().Authenticate(username, password);
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "authenticating user", this);
+            return;
+        }
+        catch (Exception ex)
+        {
+            DatabaseConnection.ShowError(ex, "authenticating user", this);
+            return;
+        }
 
         if (cashier == null)
         {
@@ -267,12 +288,13 @@ public partial class LoginForm : Form
         _errorLabel.Visible = false;
         _rememberedUser = _rememberCheck.Checked ? username : string.Empty;
 
-        MockData.CurrentCashier = cashier;
+        AppSession.CurrentCashier = cashier;
+        AppSession.RefreshSettings();
         Hide();
         var main = new MainForm(cashier);
         main.FormClosed += (s, e) =>
         {
-            MockData.CurrentCashier = null;
+            AppSession.CurrentCashier = null;
             _passwordBox.Clear();
             _passwordBox.UseSystemPasswordChar = true;
             _toggleButton.Text = "👁";

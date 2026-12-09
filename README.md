@@ -1,113 +1,107 @@
-# ☕ Brew Haven — Coffee Shop Point of Sale (POS) System
+# ☕ Brew Haven – Coffee Shop POS System
 
-**Course:** CS312 — Modern Development Tools  
-**Deliverable:** Complete Database-Driven Application (Windows Forms + GDI+ + ADO.NET / SQL Server)  
-**Platform:** C# 12 / .NET 8 Windows Forms (`net8.0-windows`) + `Microsoft.Data.SqlClient`
-
----
-
-## 📖 Project Overview
-
-**Brew Haven POS** is a full database-driven Windows desktop Point of Sale (POS) system built with **C#, .NET 8 Windows Forms, GDI+, and ADO.NET (`Microsoft.Data.SqlClient`)** connected to **SQL Server / LocalDB**.
-
-Every screen—Authentication, Dashboard KPIs & GDI+ Charts, Point of Sale Checkout, Products & Categories Management, Sales History, Receipts, Analytics Reports, and Settings—reads from and writes persistently to the relational `CoffeeShopPOS` SQL Server database.
+**Course:** CS312 – Modern Development Tools  
+**Technology Stack:** C# • .NET 8 • Windows Forms • GDI+ • ADO.NET (`Microsoft.Data.SqlClient`) • SQL Server LocalDB • Multithreading / Async (`Task`, `Thread`, `async/await`) • TCP/IP Networking (`TcpListener`, `TcpClient`, `NetworkStream`)
 
 ---
 
-## 🗄️ Database Design & Setup
+## 1. Project Description
+**Brew Haven POS** is a complete desktop Point-of-Sale and Kitchen Display application for a coffee shop. It integrates all three CS312 course milestones into one unified Visual Studio solution (`CoffeeShopPOS.sln`):
 
-### SQL Script
-The complete database creation and seed script is located at:
-- [`Database/CoffeeShopPOS_Database.sql`](Database/CoffeeShopPOS_Database.sql)
-
-### Relational Schema (6 Tables with PKs, FKs, & Constraints)
-1. **`dbo.Categories`** (`Id` PK, `Name` UNIQUE, `Description`) — 7 initial coffee shop categories.
-2. **`dbo.Products`** (`Id` PK, `CategoryId` FK → `Categories.Id`, `SellingPrice > 0`, `CostPrice > 0`, `StockQuantity >= 0`, `IsAvailable`) — 15 initial menu items.
-3. **`dbo.Cashiers`** (`Id` PK, `Username` UNIQUE, `Password`, `Role` CHECK `Admin`/`Cashier`) — 2 default accounts.
-4. **`dbo.AppSettings`** (`Id = 1` PK, `ShopName`, `Address`, `Phone`, `Currency`, `TaxRate`, `DefaultDiscount`, `ReceiptFooter`).
-5. **`dbo.Sales`** (`Id` PK, `TransactionId` UNIQUE, `CashierId` FK → `Cashiers.Id`, `OrderType`, `Subtotal`, `Discount`, `TaxRate`, `Tax`, `Total`, `PaymentMethod`, `AmountReceived`, `ChangeDue`, `Status`).
-6. **`dbo.SaleItems`** (`Id` PK, `SaleId` FK → `Sales.Id` ON DELETE CASCADE, `ProductId` FK → `Products.Id`, `UnitPrice`, `Quantity > 0`, `LineTotal` PERSISTED).
-
-### Automatic & Manual Database Initialization
-- **Connection String** (configured in `Data/DatabaseConnection.cs`):
-  ```text
-  Server=(localdb)\MSSQLLocalDB;Database=CoffeeShopPOS;Integrated Security=True;TrustServerCertificate=True;Connect Timeout=5;
-  ```
-- **Auto-Setup on First Run:** On startup, `DatabaseInitializer.EnsureDatabaseReady()` checks whether the `CoffeeShopPOS` database and tables exist on `(localdb)\MSSQLLocalDB`. If not, it automatically executes `Database/CoffeeShopPOS_Database.sql` to create and seed the database.
-- **Manual Setup (Optional):** You can also execute `Database/CoffeeShopPOS_Database.sql` manually in **SQL Server Management Studio (SSMS)** or via `sqlcmd`:
-  ```powershell
-  sqlcmd -S "(localdb)\MSSQLLocalDB" -E -i "Database\CoffeeShopPOS_Database.sql"
-  ```
+- **Phase 1 – Windows Forms GUI & GDI+ Visualization:** Coffee-themed interface with 10 screens (`LoginForm`, `MainForm`, `DashboardControl`, `POSControl`, `ProductsControl`, `CategoriesControl`, `SalesControl`, `ReceiptControl`, `AnalyticsControl`, `KitchenNetworkControl`, `SettingsControl`), custom GDI+ bar/donut charts, and receipt print preview.
+- **Phase 2 – ADO.NET & SQL Server Database Module:** Normalized 6-table relational database (`Categories`, `Products`, `Cashiers`, `AppSettings`, `Sales`, `SaleItems`), parameterized SQL commands, complete CRUD, search & filtering, `DataTable`/`DataSet`/`SqlDataAdapter` + `BindingSource`, `DataGridView`, input validation, `SqlException` handling, and ACID `SqlTransaction` (`Commit`/`Rollback`) on every sale.
+- **Phase 3 – Multithreading, Asynchronous Programming & TCP Network Application:** Concurrent background analytics & inventory auditing with live progress reporting and cancellation, plus a multi-client asynchronous TCP Client/Server Kitchen Display module.
 
 ---
 
-## 🚀 Setup & Run Instructions
-
-### Prerequisites
-- **Operating System:** Windows 10 / 11
-- **SDK:** [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
-- **Database:** SQL Server LocalDB (`MSSQLLocalDB`, included with Visual Studio) or SQL Server Express
-- **IDE:** Visual Studio 2022 (with **.NET Desktop Development** workload)
-
-### Run from Visual Studio 2022
-1. Open `CoffeeShopPOS.sln` in **Visual Studio 2022**.
-2. Wait for NuGet packages (`Microsoft.Data.SqlClient`) to restore automatically.
-3. Press **F5** (Start Debugging) or **Ctrl+F5**.
-
-### Run from Command Line
-```powershell
-dotnet build CoffeeShopPOS.sln
-dotnet run --project CoffeeShopPOS\CoffeeShopPOS.csproj
-```
-
----
-
-## 🔐 Default Login Credentials (from `dbo.Cashiers`)
-
-| Role | Username | Password |
-| :--- | :--- | :--- |
-| **Admin** | `admin` | `admin123` |
-| **Cashier** | `cashier` | `pass123` |
-
----
-
-## 📂 Project Structure
+## 2. Solution Structure
 
 ```text
-CoffeeShopPOS.sln
-README.md
-CoffeeShopPOS_Complete_Project_Documentation_EN.pdf
+CS30_Final_Project/
+├── CoffeeShopPOS.sln                   # Visual Studio Solution (3 projects)
 ├── Database/
-│   └── CoffeeShopPOS_Database.sql    # Relational schema (PK/FK/CHECK) + initial seed data
-└── CoffeeShopPOS/
-    ├── CoffeeShopPOS.csproj          # .NET 8 WinForms + Microsoft.Data.SqlClient 5.2.2
-    ├── Program.cs                    # Startup DB initialization + LoginForm entry point
-    ├── Data/                         # ADO.NET Database Layer
-    │   ├── DatabaseConnection.cs     # SqlConnection factory, connection test & SqlException handler
-    │   ├── DatabaseInitializer.cs    # Automatic schema & seed execution on first run
-    │   ├── CategoryRepository.cs     # Connected SqlDataReader, ExecuteScalar & DataTable CRUD
-    │   ├── ProductRepository.cs      # Parameterized CRUD, search/filter & DataSet/SqlDataAdapter
-    │   ├── SaleRepository.cs         # Atomic SqlTransaction (Commit/Rollback) + combined filters
-    │   ├── AnalyticsRepository.cs    # SQL aggregations & DataSet/DataTable report queries
-    │   ├── CashierRepository.cs      # Parameterized login authentication
-    │   └── SettingsRepository.cs     # Persistent shop/tax/currency configuration
-    ├── Models/                       # Domain models & enums
-    ├── Helpers/                      # ThemeManager, UIHelper, ValidationHelper, AppSession
-    ├── Forms/                        # LoginForm (+ Designer) & MainForm (+ Designer/resx)
-    ├── UserControls/                 # 8 DB-connected screens (+ .Designer.cs files)
-    └── Dialogs/                      # 4 modal dialogs (+ .Designer.cs files)
+│   └── CoffeeShopPOS_Database.sql      # Complete SQL Server schema + seed data
+├── CoffeeShopPOS.Shared/               # Shared TCP protocol DTOs & UTF-8 framing
+│   ├── NetworkMessage.cs
+│   └── MessageFraming.cs
+├── CoffeeShopPOS.KitchenServer/        # Multi-Client TCP Kitchen Display Server (WinForms)
+│   ├── KitchenServerEngine.cs
+│   ├── KitchenServerForm.cs / .Designer.cs
+│   └── Program.cs
+└── CoffeeShopPOS/                      # Main Coffee Shop POS Client Application (WinForms)
+    ├── Data/                           # ADO.NET repositories & DatabaseInitializer
+    ├── Dialogs/                        # Modal CRUD & confirmation dialogs
+    ├── Forms/                          # LoginForm, MainForm
+    ├── Helpers/                        # ThemeManager, UIHelper, AppSession
+    ├── Models/                         # Domain models
+    ├── Network/                        # PosNetworkClient (Async TCP Client)
+    ├── Services/                       # BackgroundAuditService (Multithreading/Async)
+    └── UserControls/                   # All POS screens including KitchenNetworkControl
 ```
 
 ---
 
-## ✅ Implemented ADO.NET & Database Features
+## 3. Building and Running the Project
 
-- **Connected Data Access (`SqlConnection`, `SqlCommand`, `SqlDataReader`, `ExecuteScalar`, `ExecuteNonQuery`):** Used across login authentication, scalar counts/totals, product lookup by PK, and CRUD inserts/updates/deletes with explicit `DBNull.Value` handling and `using` disposal.
-- **Disconnected Data Access (`DataTable`, `DataSet`, `SqlDataAdapter.Fill`):** Used in `ProductRepository.GetProductsAndCategoriesDataSet()`, `CategoryRepository.GetCategoriesDataTable()`, `SaleRepository.GetSalesDataTable()`, and `AnalyticsRepository.GenerateReport()`.
-- **WinForms Data Binding (`BindingSource` + `DataGridView`):** `ProductsControl`, `CategoriesControl`, `SalesControl`, and `AnalyticsControl` bind their `DataGridView` controls through `BindingSource` to database-filled `DataTable` objects and rebind immediately after every Insert/Update/Delete.
-- **Parameterized SQL Commands:** All user inputs (`@Name`, `@CategoryId`, `@Search`, `@FromDate`, `@ToDate`, `@Status`, etc.) use typed `SqlParameter` objects without string concatenation.
-- **Database Transactions (`BeginTransaction`, `Commit`, `Rollback`):**
-  - `SaleRepository.CompleteSale(sale)` atomically inserts into `dbo.Sales`, inserts all `dbo.SaleItems`, and deducts `dbo.Products.StockQuantity`. If any item lacks sufficient stock or any SQL error occurs, the entire transaction rolls back cleanly.
-  - `SaleRepository.CancelSaleWithStockRestore(saleId)` atomically marks a completed sale as `Cancelled` and restores the sold quantities back into `dbo.Products` inside a single SQL transaction.
-- **Database Exception Handling & Validation:** Client-side checks in `ValidationHelper` plus centralized `try / catch (SqlException)` handling in `DatabaseConnection.FormatSqlException` covering connection errors, duplicate keys (`2627`/`2601`), foreign key/check constraint violations (`547`), and missing objects (`208`).
-- **Live Reports & GDI+ Charts:** `DashboardControl` and `AnalyticsControl` (8 report types + CSV export) compute all KPIs, tables, and GDI+ charts directly from SQL Server records.
+### Prerequisites
+- **Visual Studio 2022** (with *.NET desktop development* workload) or **.NET 8 SDK**
+- **SQL Server LocalDB** (`(localdb)\MSSQLLocalDB`)
+
+### Build & Run in Visual Studio
+1. Open `CoffeeShopPOS.sln` in Visual Studio 2022.
+2. Restore NuGet packages and build the solution (`Ctrl + Shift + B`).
+3. To test both Server and Client together, right-click the Solution → **Configure Startup Projects...** → select **Multiple startup projects** → set both `CoffeeShopPOS.KitchenServer` and `CoffeeShopPOS` to **Start**, then press `F5`.
+   - Alternatively, right-click `CoffeeShopPOS.KitchenServer` → **Debug → Start New Instance**, then start `CoffeeShopPOS` (you can launch multiple instances of `CoffeeShopPOS` to test multi-client connections).
+
+### Default Demo Login Credentials
+- **Admin:** `admin` / `admin123`
+- **Cashier:** `cashier` / `pass123`
+
+---
+
+## 4. Database Setup Instructions
+- The application automatically runs `Database/CoffeeShopPOS_Database.sql` on startup via `DatabaseInitializer.EnsureDatabaseReady()` if the `CoffeeShopPOS` database does not yet exist on `(localdb)\MSSQLLocalDB`.
+- To set up manually, execute `Database/CoffeeShopPOS_Database.sql` in SQL Server Management Studio (SSMS) or via `sqlcmd`:
+  ```powershell
+  sqlcmd -S "(localdb)\MSSQLLocalDB" -i "Database\CoffeeShopPOS_Database.sql"
+  ```
+- Connection string (defined in `CoffeeShopPOS/Data/DatabaseConnection.cs`):
+  `Server=(localdb)\MSSQLLocalDB;Database=CoffeeShopPOS;Integrated Security=True;TrustServerCertificate=True;`
+
+---
+
+## 5. Network Configuration (IP Address & Port)
+- **Default Server IP Address (Localhost):** `127.0.0.1`
+- **Default TCP Port:** `5050`
+- **Protocol:** TCP/IP with UTF-8 newline-delimited JSON message framing (`MessageFraming.cs`)
+
+### Starting the Kitchen Display TCP Server
+1. Run the `CoffeeShopPOS.KitchenServer` project.
+2. Confirm the TCP Port (default `5050`) and click **▶ Start Server**.
+3. The status badge turns green (`● Listening on port 5050`) and server activity is logged in real time.
+
+### Connecting POS Clients (Single or Multi-Client)
+1. Run one or more instances of `CoffeeShopPOS` and log in.
+2. Open the **📡 Kitchen Network** page from the sidebar.
+3. Verify **Server IP** (`127.0.0.1`), **Port** (`5050`), and **Terminal Name** (e.g., `POS-admin` or `POS-cashier`), then click **🔌 Connect**.
+4. You can now:
+   - Complete any real sale in **🛒 POS / New Sale** — after the SQL Server transaction commits, the order is automatically transmitted over TCP to the Kitchen Display Server.
+   - Send kitchen notes, pings, or test orders from **📡 Kitchen Network**.
+   - On the **Kitchen Server**, select an incoming order and click **🔥 Mark Preparing** or **✅ Mark Ready**, or send a **📢 Broadcast** announcement — all connected POS terminals receive the live update immediately.
+
+---
+
+## 6. Implemented Multithreading & Asynchronous Programming Features
+- **Background Operations (`Task.Run` & Worker `Thread`):** `BackgroundAuditService` executes all 8 SQL Server analytics reports concurrently via `Task.Run()` while a dedicated background `Thread` (`BrewHaven-InventoryAuditWorker`) performs SQL Server product stock verification. `POSControl.CompleteSale` and `AnalyticsControl.GenerateReportAsync` also execute database work asynchronously so the UI never freezes.
+- **Progress Reporting (`IProgress<AuditProgress>` / `Progress<T>`):** In **📈 Sales Analytics**, clicking **⚡ Run Full Audit (Async)** updates a live `ProgressBar` and status label (`Processing` → `In Progress (XX%)` → `Completed` / `Cancelled` / `Failed`) reflecting actual completed database stages.
+- **Cooperative Cancellation (`CancellationTokenSource` / `CancellationToken`):** Clicking **⏹ Cancel** cancels the audit cleanly, catches `OperationCanceledException` separately from unexpected errors, restores UI controls in `finally`, and allows restarting the audit immediately.
+- **Synchronization & Race Condition Prevention (`lock`):** Shared audit counters (`completedStages`, `totalRowsAnalyzed`, `findings`) and the server's connected-client dictionary (`_clients`) are protected with `lock` to guarantee thread safety and prevent race conditions.
+- **Thread-Safe GUI Updates (`InvokeRequired` / `BeginInvoke`):** All cross-thread UI updates in `KitchenServerForm`, `KitchenNetworkControl`, and `AnalyticsControl` marshal safely to the UI thread without disabling cross-thread checks.
+
+---
+
+## 7. Implemented TCP Network Application Features
+- **Multi-Client TCP Server (`KitchenServerEngine`):** Uses `TcpListener`, `Start()`, `AcceptTcpClientAsync()`, and `Stop()`. Supports multiple simultaneous POS clients independently via per-client async tasks and `lock`-synchronized client management.
+- **Asynchronous TCP Client (`PosNetworkClient`):** Uses `TcpClient`, `ConnectAsync()`, `GetStream()`, continuous async receive loops (`ReadAsync`), and `SemaphoreSlim`-synchronized `WriteAsync` over `NetworkStream` using `Encoding.UTF8.GetBytes` / `Encoding.UTF8.GetString`.
+- **Bidirectional & Continuous Communication:** Supports `REGISTER`, `ORDER`, `ORDER_STATUS`, `CHAT`, `BROADCAST`, `ACK`, and `PING`/`PONG` over persistent TCP connections with proper newline message framing and remote disconnect detection.
+- **Graceful Shutdown, Validation & Exception Handling:** Validates IP address, port range, empty messages, and connection states; cleanly handles `SocketException`, `IOException`, and `OperationCanceledException`; supports restarting the server and reconnecting clients cleanly.

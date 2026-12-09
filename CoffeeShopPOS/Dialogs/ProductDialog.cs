@@ -1,6 +1,8 @@
-﻿using System.Globalization;
+using System.Globalization;
+using CoffeeShopPOS.Data;
 using CoffeeShopPOS.Helpers;
 using CoffeeShopPOS.Models;
+using Microsoft.Data.SqlClient;
 
 namespace CoffeeShopPOS.Dialogs;
 
@@ -76,7 +78,15 @@ public partial class ProductDialog : Form
         Controls.Add(MakeLabel("Category *", y));
         _categoryBox = new ComboBox { Location = new Point(x, y + 20), Width = w };
         ThemeManager.StyleComboBox(_categoryBox);
-        var categories = MockData.GetCategories();
+        List<Category> categories = new();
+        try
+        {
+            categories = new CategoryRepository().GetAll();
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading categories", this);
+        }
         _categoryBox.DataSource = categories;
         _categoryBox.DisplayMember = "Name";
         _categoryBox.ValueMember = "Id";

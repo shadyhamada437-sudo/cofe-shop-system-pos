@@ -1,5 +1,7 @@
-﻿using CoffeeShopPOS.Helpers;
+using CoffeeShopPOS.Data;
+using CoffeeShopPOS.Helpers;
 using CoffeeShopPOS.Models;
+using Microsoft.Data.SqlClient;
 using System.Globalization;
 using System.Text;
 
@@ -7,12 +9,15 @@ namespace CoffeeShopPOS.UserControls;
 
 /// <summary>
 /// Point-of-sale screen: product selection on the left, cart and payment on the right.
-/// Works purely with in-memory data (MockData).
+/// Connected to SQL Server via ADO.NET repositories and atomic SQL transactions.
 /// </summary>
 public partial class POSControl : UserControl
 {
     // ───────────── Constants / styling data ─────────────
-    private static decimal TaxRatePercent => MockData.Settings.TaxRate;
+    private static decimal TaxRatePercent => AppSession.Settings.TaxRate;
+    private readonly ProductRepository _productRepo = new();
+    private readonly CategoryRepository _categoryRepo = new();
+    private readonly SaleRepository _saleRepo = new();
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     private static readonly Color LightButton = Color.FromArgb(240, 233, 223);
     private static readonly Color LineColor = Color.FromArgb(232, 226, 218);
@@ -151,11 +156,20 @@ public partial class POSControl : UserControl
 
     private string SearchText => _search.Text == (string?)_search.Tag ? "" : _search.Text.Trim();
 
-    /// <summary>Re-reads products/categories from the shared store and refreshes the left side.</summary>
+    /// <summary>Re-reads products/categories from SQL Server and refreshes the left side.</summary>
     private void ReloadCatalog()
     {
-        _products = MockData.GetProducts().ToList();
-        var names = MockData.GetCategories().Select(c => c.Name).ToList();
+        List<string> names;
+        try
+        {
+            _products = _productRepo.GetAll();
+            names = _categoryRepo.GetAll().Select(c => c.Name).ToList();
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading product catalog", FindForm());
+            return;
+        }
         if (_activeCategory != "All" && !names.Contains(_activeCategory)) _activeCategory = "All";
 
         _categoryFlow.SuspendLayout();
@@ -692,7 +706,19 @@ public partial class POSControl : UserControl
 
     // ═════════════════════════ Cart ═════════════════════════
 
-    private void NewTransaction() => _txnLabel.Text = _txnNumber = MockData.NextTransactionId();
+    private void NewTransaction()
+    {
+        try
+        {
+            _txnNumber = _saleRepo.NextTransactionId();
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "generating transaction number", FindForm());
+            _txnNumber = $"TXN-{DateTime.Now:HHmmss}";
+        }
+        _txnLabel.Text = _txnNumber;
+    }
 
     private void AddToCart(Product p)
     {
@@ -913,7 +939,7 @@ public partial class POSControl : UserControl
 
     // ═════════════════════════ Complete sale ═════════════════════════
 
-    private void CompleteSale()
+    private async void CompleteSale()
     {
         var owner = FindForm();
 
@@ -976,14 +1002,24 @@ public partial class POSControl : UserControl
         if (MessageBox.Show(owner, sb.ToString(), "Confirm Sale", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
             return;
 
-        var cashier = MockData.CurrentCashier ?? MockData.Cashiers.FirstOrDefault();
+        var cashier = AppSession.CurrentCashier ?? new CashierRepository().GetFirstOrDefault();
+        if (cashier == null)
+        {
+            MessageBox.Show(owner, "No cashier record found in the database.", "Cashier Missing",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        string tableNote = _isDineIn && _tableBox.Text.Trim().Length > 0
+            ? $"Dine In (Table {_tableBox.Text.Trim()})"
+            : (_isDineIn ? "Dine In" : "Takeaway");
+
         var sale = new Sale
         {
-            Id = MockData.NextSaleId(),
             TransactionId = _txnNumber,
             DateTime = DateTime.Now,
-            CashierId = cashier?.Id ?? 0,
-            CashierName = cashier?.Name ?? "Unknown",
+            CashierId = cashier.Id,
+            CashierName = cashier.Name,
             OrderType = _isDineIn ? OrderType.DineIn : OrderType.Takeaway,
             Items = _cart.Select(l => new SaleItem
             {
@@ -1002,10 +1038,44 @@ public partial class POSControl : UserControl
             ChangeDue = change,
             Status = SaleStatus.Completed
         };
-        MockData.Sales.Add(sale);
 
+        UseWaitCursor = true;
+        try
+        {
+            // Execute SQL Server ACID transaction on a background thread so the UI stays responsive.
+            await Task.Run(() => _saleRepo.CompleteSale(sale));
+        }
+        catch (Exception ex)
+        {
+            UseWaitCursor = false;
+            DatabaseConnection.ShowError(ex, "completing sale transaction (changes rolled back)", owner);
+            return;
+        }
+        finally
+        {
+            if (!IsDisposed)
+                UseWaitCursor = false;
+        }
+
+        string kitchenNotice = string.Empty;
+        if (AppSession.NetworkClient.IsConnected)
+        {
+            try
+            {
+                string itemsSummary = string.Join(", ", sale.Items.Select(i => $"{i.Quantity}x {i.ProductName}"));
+                await AppSession.NetworkClient.SendOrderAsync(sale.TransactionId, tableNote, itemsSummary, sale.Total);
+                kitchenNotice = "\nOrder transmitted to Kitchen Display Server over TCP.";
+            }
+            catch (Exception ex)
+            {
+                kitchenNotice = $"\n(Note: Could not transmit to Kitchen Server: {ex.Message})";
+            }
+        }
+
+        ReloadCatalog();
         ResetForm();
-        MessageBox.Show(owner, "Sale completed successfully!", "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show(owner, $"Sale {sale.TransactionId} saved to database successfully!{kitchenNotice}", "Success",
+            MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private void ResetForm()

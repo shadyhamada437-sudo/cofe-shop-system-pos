@@ -1,12 +1,14 @@
-﻿using System.Drawing.Drawing2D;
+using System.Drawing.Drawing2D;
+using CoffeeShopPOS.Data;
 using CoffeeShopPOS.Helpers;
 using CoffeeShopPOS.Models;
+using Microsoft.Data.SqlClient;
 
 namespace CoffeeShopPOS.UserControls;
 
 /// <summary>
 /// Application settings screen (shop info, financial, receipt, system, about).
-/// Saved values are written to <see cref="MockData.Settings"/>.
+/// Reads and persists settings in SQL Server via SettingsRepository.
 /// </summary>
 public partial class SettingsControl : UserControl
 {
@@ -15,17 +17,7 @@ public partial class SettingsControl : UserControl
         "USD ($)", "EUR (€)", "EGP (E£)", "SAR (﷼)", "AED (د.إ)"
     };
 
-    private static AppSettings FactoryDefaults() => new()
-    {
-        ShopName = "Brew Haven",
-        Address = "123 Coffee Street, Cityville",
-        Phone = "(555) 123-4567",
-        Currency = "$",
-        TaxRate = 14m,
-        DefaultDiscount = 0m,
-        ReceiptFooter = "Thank you for visiting Brew Haven!",
-        LogoPath = string.Empty
-    };
+    private readonly SettingsRepository _settingsRepo = new();
 
     private const int LabelX = 20;
     private const int InputX = 190;
@@ -59,9 +51,17 @@ public partial class SettingsControl : UserControl
         Padding = new Padding(30);
 
         BuildLayout();
-        LoadSettings(MockData.Settings);
-        if (MockData.CurrentCashier != null)
-            _currentUserLabel.Text = $"{MockData.CurrentCashier.Name} ({MockData.CurrentCashier.Role})";
+        try
+        {
+            AppSession.Settings = _settingsRepo.GetSettings();
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading settings", FindForm());
+        }
+        LoadSettings(AppSession.Settings);
+        if (AppSession.CurrentCashier != null)
+            _currentUserLabel.Text = $"{AppSession.CurrentCashier.Name} ({AppSession.CurrentCashier.Role})";
     }
 
     // ───────────── Layout ─────────────
@@ -240,7 +240,7 @@ public partial class SettingsControl : UserControl
 
     private Panel BuildSystemCard()
     {
-        var (wrapper, card) = CreateCard("System", 165);
+        var (wrapper, card) = CreateCard("System & Database", 180);
 
         AddLabel(card, "Theme:", 55);
         _theme.Items.Add("Light Theme");
@@ -263,6 +263,17 @@ public partial class SettingsControl : UserControl
         _currentUserLabel.ForeColor = ThemeManager.MainText;
         _currentUserLabel.Location = new Point(InputX, 99 + 5);
         card.Controls.Add(_currentUserLabel);
+
+        var testDbBtn = UIHelper.CreateIconButton("🔌 Test SQL Connection", ThemeManager.Primary);
+        testDbBtn.Size = new Size(210, 36);
+        testDbBtn.Location = new Point(InputX + 260, 94);
+        testDbBtn.Click += (_, _) =>
+        {
+            bool ok = DatabaseConnection.TestConnection(out string msg);
+            MessageBox.Show(FindForm(), msg, "SQL Server Connection Test",
+                MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Error);
+        };
+        card.Controls.Add(testDbBtn);
 
         return wrapper;
     }
@@ -344,7 +355,7 @@ public partial class SettingsControl : UserControl
         ValidationHelper.ClearValidationError(_errorLabel);
         _errorLabel.Height = 0;
 
-        MockData.Settings = new AppSettings
+        var updated = new AppSettings
         {
             ShopName = _shopName.Text.Trim(),
             Address = _address.Text.Trim(),
@@ -353,11 +364,20 @@ public partial class SettingsControl : UserControl
             TaxRate = decimal.Parse(_taxRate.Text.Trim()),
             DefaultDiscount = decimal.Parse(_discount.Text.Trim()),
             ReceiptFooter = _footer.Text.Replace("\r\n", "\n"),
-            LogoPath = MockData.Settings.LogoPath
+            LogoPath = AppSession.Settings.LogoPath
         };
 
-        MessageBox.Show("Settings saved successfully!", "Settings",
-            MessageBoxButtons.OK, MessageBoxIcon.Information);
+        try
+        {
+            _settingsRepo.SaveSettings(updated);
+            AppSession.Settings = updated;
+            MessageBox.Show("Settings saved to database successfully!", "Settings",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "saving settings", FindForm());
+        }
     }
 
     private void ResetDefaults()
@@ -367,7 +387,7 @@ public partial class SettingsControl : UserControl
             "Reset Defaults", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (result != DialogResult.Yes) return;
 
-        LoadSettings(FactoryDefaults());
+        LoadSettings(SettingsRepository.FactoryDefaults());
         ValidationHelper.ClearValidationError(_errorLabel);
         _errorLabel.Height = 0;
     }

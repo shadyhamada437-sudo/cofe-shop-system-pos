@@ -20,6 +20,7 @@ public static class ThemeManager
     public static readonly Color Success          = ColorTranslator.FromHtml("#2E8B57");
     public static readonly Color Warning          = ColorTranslator.FromHtml("#D99A27");
     public static readonly Color Danger           = ColorTranslator.FromHtml("#C94C4C");
+    public static readonly Color Border           = Color.FromArgb(224, 214, 204);
 
     // ───────────── Fonts ─────────────
     private const string FontFamily = "Segoe UI";
@@ -63,6 +64,25 @@ public static class ThemeManager
             btn.FlatAppearance.MouseOverBackColor = Color.FromArgb(245, 240, 233);
             btn.FlatAppearance.MouseDownBackColor = Color.FromArgb(235, 228, 218);
         }
+    }
+
+    public static void StylePrimaryButton(Button btn) => StyleButton(btn, true);
+    public static void StyleSecondaryButton(Button btn) => StyleButton(btn, false);
+
+    public static void StyleSuccessButton(Button btn)
+    {
+        StyleButton(btn, true);
+        btn.BackColor = Success;
+        btn.FlatAppearance.MouseOverBackColor = ControlPaint.Dark(Success, 0.1f);
+        btn.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(Success, 0.2f);
+    }
+
+    public static void StyleDangerButton(Button btn)
+    {
+        StyleButton(btn, true);
+        btn.BackColor = Danger;
+        btn.FlatAppearance.MouseOverBackColor = ControlPaint.Dark(Danger, 0.1f);
+        btn.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(Danger, 0.2f);
     }
 
     /// <summary>Style a panel with the main background color.</summary>

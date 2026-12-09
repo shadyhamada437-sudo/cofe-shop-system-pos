@@ -1,14 +1,16 @@
-﻿using System.Drawing.Drawing2D;
+using System.Drawing.Drawing2D;
 using System.Drawing.Printing;
+using CoffeeShopPOS.Data;
 using CoffeeShopPOS.Dialogs;
 using CoffeeShopPOS.Helpers;
 using CoffeeShopPOS.Models;
+using Microsoft.Data.SqlClient;
 
 namespace CoffeeShopPOS.UserControls;
 
 /// <summary>
-/// Billing / Receipts screen: pick a transaction, view a receipt-style panel and print-preview it.
-/// The receipt is drawn by a single renderer shared by the on-screen panel and the print document.
+/// Billing / Receipts screen backed by SQL Server via ADO.NET.
+/// Loads transaction headers and line items from the database and renders the receipt via GDI+.
 /// </summary>
 public partial class ReceiptControl : UserControl
 {
@@ -19,7 +21,7 @@ public partial class ReceiptControl : UserControl
 
     private sealed record Line(string Left, string Right, Font Font, Align Align, float SpaceAfter = 0);
 
-    private readonly List<Sale> _sales = MockData.GetSales();
+    private readonly SaleRepository _saleRepo = new();
     private readonly ComboBox _selector;
     private readonly Panel _scrollHost;
     private readonly Panel _receiptPanel;
@@ -77,23 +79,52 @@ public partial class ReceiptControl : UserControl
         Controls.Add(_scrollHost);
         Controls.Add(topBar);
 
-        // ── Data ──
-        int targetIndex = 0;
-        int idx = 0;
-        foreach (var s in _sales.OrderByDescending(x => x.DateTime))
-        {
-            _selector.Items.Add(new SaleItemRef(s));
-            if (initialSale != null && s.Id == initialSale.Id)
-                targetIndex = idx;
-            idx++;
-        }
         _selector.SelectedIndexChanged += (s, e) =>
         {
-            _current = (_selector.SelectedItem as SaleItemRef)?.Sale;
+            if (_selector.SelectedItem is SaleItemRef itemRef)
+            {
+                try
+                {
+                    _current = _saleRepo.GetByIdWithItems(itemRef.Sale.Id);
+                }
+                catch (SqlException ex)
+                {
+                    DatabaseConnection.ShowError(ex, "loading receipt details", FindForm());
+                    _current = null;
+                }
+            }
+            else
+            {
+                _current = null;
+            }
             LoadReceipt();
         };
-        if (_selector.Items.Count > 0) _selector.SelectedIndex = targetIndex;
-        else LoadReceipt();
+
+        LoadTransactions(initialSale);
+    }
+
+    private void LoadTransactions(Sale? initialSale)
+    {
+        try
+        {
+            var sales = _saleRepo.GetAllHeaders();
+            _selector.Items.Clear();
+            int targetIndex = 0;
+            for (int i = 0; i < sales.Count; i++)
+            {
+                _selector.Items.Add(new SaleItemRef(sales[i]));
+                if (initialSale != null && sales[i].Id == initialSale.Id)
+                    targetIndex = i;
+            }
+
+            if (_selector.Items.Count > 0) _selector.SelectedIndex = targetIndex;
+            else LoadReceipt();
+        }
+        catch (SqlException ex)
+        {
+            DatabaseConnection.ShowError(ex, "loading transactions for receipt", FindForm());
+            LoadReceipt();
+        }
     }
 
     private sealed class SaleItemRef
@@ -131,7 +162,7 @@ public partial class ReceiptControl : UserControl
 
     private List<Line> BuildLines()
     {
-        var cfg = MockData.Settings;
+        var cfg = AppSession.Settings;
         var lines = new List<Line>
         {
             new($"☕ {cfg.ShopName}", "", _shopFont, Align.Center, 2),
@@ -170,14 +201,12 @@ public partial class ReceiptControl : UserControl
         lines.Add(new("Change Due:", s.ChangeDue.ToString("C2"), _bodyFont, Align.Split));
         lines.Add(new("", "", _bodyFont, Align.Separator));
 
-        lines.Add(new("Thank you for visiting Brew Haven! ☕", "", _thanksFont, Align.Center, 2));
+        lines.Add(new(string.IsNullOrWhiteSpace(cfg.ReceiptFooter) ? $"Thank you for visiting {cfg.ShopName}! ☕" : cfg.ReceiptFooter,
+            "", _thanksFont, Align.Center, 2));
         lines.Add(new("Have a wonderful day!", "", _smallFont, Align.Center, 6));
         return lines;
     }
 
-    /// <summary>
-    /// Renders (or only measures, when g is null) the receipt into the given width. Returns total height.
-    /// </summary>
     private float RenderReceipt(Graphics? g, float width)
     {
         Graphics? measure = null;
@@ -285,4 +314,3 @@ public partial class ReceiptControl : UserControl
         base.Dispose(disposing);
     }
 }
-
